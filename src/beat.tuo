@@ -1,0 +1,165 @@
+module beat;
+
+// beat — the periodic scheduler (`beat_schedule`).
+//
+// Celery beat is a separate process holding a table of entries, each with a
+// period in seconds. It wakes, asks every entry whether it is due, and for
+// each due entry publishes a message and records the time it last ran.
+//
+// The seven entries below are the deployment's own `beat_schedule`, periods
+// included. The subtlety this module makes explicit is the one beat actually
+// gets wrong in practice: an entry that is due while the *previous* run of
+// the same entry is still queued would pile up duplicates. Celery's answer is
+// that beat only tracks `last_run`, so a slow task simply overlaps. `due_at`
+// advances `last_run` by a whole period on firing, so a beat process that is
+// itself late fires once and re-dates from now rather than firing repeatedly
+// to "catch up" -- which is what `a late tick fires once, not once per missed
+// period` pins.
+
+import task::Task;
+import task::new_task_at;
+
+/// One `beat_schedule` entry: a task, its period, and when it last fired.
+pub struct Entry {
+    name_id: Int,
+    period_secs: Int,
+    last_run_secs: Int,
+    arg: Int,
+}
+
+/// The schedule: a list of entries plus the counter that gives each published
+/// message a unique task id.
+pub struct Schedule {
+    entries: Array[Entry],
+    next_id: Int,
+}
+
+/// A schedule entry that has never run, so it fires on the first tick at or
+/// after `start_secs`.
+pub fn entry(take name_id: Int, take period_secs: Int, take start_secs: Int) -> Entry {
+    Entry { name_id: name_id, period_secs: period_secs, last_run_secs: start_secs, arg: 0 }
+}
+
+/// An empty schedule whose first published task id is `first_id`.
+pub fn schedule(take first_id: Int) -> Schedule {
+    Schedule { entries: std::array::empty(), next_id: first_id }
+}
+
+/// Add an entry to a schedule.
+pub fn add(mut s: Schedule, in e: Entry) -> () {
+    std::array::push(s.entries, copy_entry(e));
+}
+
+/// The number of entries in a schedule.
+pub fn entry_count(in s: Schedule) -> Int {
+    std::array::len(s.entries)
+}
+
+/// The next moment `e` is due: one full period after its last run.
+pub fn due_at(in e: Entry) -> Int {
+    e.last_run_secs + e.period_secs
+}
+
+/// Whether `e` should fire at `now_secs`.
+pub fn is_due(in e: Entry, take now_secs: Int) -> Bool {
+    now_secs >= due_at(e)
+}
+
+/// Run one beat tick: publish a task for every entry now due.
+///
+/// Returns the tasks to send. Each due entry is re-dated to `now_secs`, so a
+/// beat process that wakes late fires the entry ONCE and resumes its period
+/// from now -- it does not replay every period it slept through.
+pub fn tick(mut s: Schedule, take now_secs: Int) -> Array[Task] {
+    var out = std::array::empty();
+    var i = 0;
+    let n = std::array::len(s.entries);
+    while i < n {
+        let e = std::array::get(s.entries, i);
+        if is_due(e, now_secs) {
+            std::array::push(out, new_task_at(s.next_id, e.name_id, e.arg, now_secs));
+            s.next_id = s.next_id + 1;
+            std::array::set(s.entries, i, Entry { name_id: e.name_id, period_secs: e.period_secs, last_run_secs: now_secs, arg: e.arg });
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// A copy of a borrowed entry.
+fn copy_entry(in e: Entry) -> Entry {
+    Entry { name_id: e.name_id, period_secs: e.period_secs, last_run_secs: e.last_run_secs, arg: e.arg }
+}
+
+/// The deployment's real `beat_schedule`, periods and all.
+///
+/// Transcribed from `celery_config.py`: the two 30-second crawler polls, the
+/// 15-minute posting scan, the 30-minute stale-analysis recovery, the 3-hour
+/// payment sweep, and the two daily cleanups.
+pub fn default_schedule(take first_id: Int) -> Schedule {
+    var s = schedule(first_id);
+    add(s, entry(registry::id_scan_expired_postings(), 900, 0));
+    add(s, entry(registry::id_recover_stale_analyses(), 1800, 0));
+    add(s, entry(registry::id_poll_to_analyze(), 30, 0));
+    add(s, entry(registry::id_poll_to_crawl(), 30, 0));
+    add(s, entry(registry::id_cleanup_deactivated_accounts(), 86400, 0));
+    add(s, entry(registry::id_extract_documents(), 86400, 0));
+    add(s, entry(registry::id_cancel_stale_payments(), 10800, 0));
+    s
+}
+
+spec due_at {
+    then due_at(entry(0, 900, 0)) == 900;
+    then due_at(entry(0, 30, 1000)) == 1030;
+}
+
+spec is_due {
+    then !is_due(entry(0, 900, 0), 899);
+    then is_due(entry(0, 900, 0), 900);
+    then is_due(entry(0, 900, 0), 5000);
+}
+
+spec "a tick fires only the entries whose period has elapsed" {
+    when var s = default_schedule(100);
+    // At t=30 only the two 30-second polls are due.
+    when let first = tick(s, 30);
+    then std::array::len(first) == 2;
+    // At t=60 they are due again; nothing slower has come round yet.
+    when let second = tick(s, 60);
+    then std::array::len(second) == 2;
+    // At t=900 the polls and the 15-minute posting scan all fire.
+    when let third = tick(s, 900);
+    then std::array::len(third) == 3;
+}
+
+spec "a late tick fires once, not once per missed period" {
+    // Beat sleeps through 100 whole 30-second periods. Celery re-dates from
+    // now rather than replaying the backlog, so this is ONE message, not 100.
+    when var s = schedule(1);
+    when let _a = add(s, entry(registry::id_poll_to_crawl(), 30, 0));
+    when let fired = tick(s, 3000);
+    then std::array::len(fired) == 1;
+    // And the entry is re-dated to now, so it is not due again immediately.
+    when let again = tick(s, 3001);
+    then std::array::len(again) == 0;
+    when let later = tick(s, 3030);
+    then std::array::len(later) == 1;
+}
+
+spec "beat publishes tasks dated now, with unique ids" {
+    when var s = schedule(500);
+    when let _a = add(s, entry(registry::id_poll_to_crawl(), 30, 0));
+    when let _b = add(s, entry(registry::id_poll_to_analyze(), 30, 0));
+    when let fired = tick(s, 30);
+    then std::array::len(fired) == 2;
+    then std::array::get(fired, 0).id == 500;
+    then std::array::get(fired, 1).id == 501;
+    // Dated now, so a worker may pick them up immediately.
+    then std::array::get(fired, 0).eta_secs == 30;
+    then task::is_due(std::array::get(fired, 0), 30);
+}
+
+spec default_schedule {
+    // All seven `beat_schedule` entries are present.
+    then entry_count(default_schedule(0)) == 7;
+}

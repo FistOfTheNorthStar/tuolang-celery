@@ -1,0 +1,213 @@
+module registry;
+
+// registry — the task catalogue: name -> id -> retry policy.
+//
+// Celery's registry maps a dotted string to a callable, and `send_task` looks
+// the body up by that string at runtime. tuonelang v0 has no dynamic dispatch
+// by name and no capturing closures, so a string cannot be turned back into a
+// function to call.
+//
+// The engine keeps the useful half and drops the unsound half: a name resolves
+// to a stable `name_id`, and everything the scheduler needs -- the retry
+// policy, the route -- is a total function of that id. Executing the body is
+// then a `match` on the id in `worker.tuo`, which the compiler checks for
+// exhaustiveness. A task that is registered but has no arm is a compile error
+// (T0007), where Celery raises `NotRegistered` at runtime, in production.
+//
+// The twelve names below are the twelve task modules the deployment loads via
+// Celery's `include=[...]` list.
+
+import routing::Queue;
+import routing::route_of;
+import routing::default_table;
+import routing::Route;
+import task::RetryPolicy;
+import task::policy_none;
+import task::policy_fixed;
+
+/// The registered tasks, by stable id.
+///
+/// Each id names one task the deployment actually declares, with the retry
+/// arguments its `@celery_app.task(...)` decorator carries.
+pub fn id_send_verification_email() -> Int {
+    0
+}
+pub fn id_send_password_reset() -> Int {
+    1
+}
+pub fn id_scan_expired_postings() -> Int {
+    2
+}
+pub fn id_run_deep_analysis() -> Int {
+    3
+}
+pub fn id_recover_stale_analyses() -> Int {
+    4
+}
+pub fn id_process_image() -> Int {
+    5
+}
+pub fn id_crawl_site() -> Int {
+    6
+}
+pub fn id_discover_businesses() -> Int {
+    7
+}
+pub fn id_poll_to_analyze() -> Int {
+    8
+}
+pub fn id_poll_to_crawl() -> Int {
+    9
+}
+pub fn id_cleanup_deactivated_accounts() -> Int {
+    10
+}
+pub fn id_cancel_stale_payments() -> Int {
+    11
+}
+pub fn id_extract_documents() -> Int {
+    12
+}
+pub fn id_verify_identity() -> Int {
+    13
+}
+
+/// How many task ids are registered.
+pub fn task_count() -> Int {
+    14
+}
+
+/// The dotted Celery name of a registered task.
+///
+/// These are the real names from `app/tasks/`, and they are what the routing
+/// table matches against -- so `queue_for` below is the genuine composition
+/// of the registry and the router, not a shortcut.
+pub fn name_of(take id: Int) -> Str {
+    if id == 0 {
+        "app.tasks.auth_email_tasks.send_verification_email_task"
+    } else {
+        if id == 1 {
+            "app.tasks.auth_email_tasks.send_password_reset_task"
+        } else {
+            if id == 2 {
+                "app.tasks.match_tasks.scan_expired_postings_task"
+            } else {
+                if id == 3 {
+                    "app.tasks.analysis_tasks.run_deep_analysis_task"
+                } else {
+                    if id == 4 {
+                        "app.tasks.analysis_tasks.recover_stale_analyses_task"
+                    } else {
+                        if id == 5 {
+                            "app.tasks.image_tasks.process_image_task"
+                        } else {
+                            if id == 6 {
+                                "app.tasks.crawler_tasks.crawl_site_task"
+                            } else {
+                                if id == 7 {
+                                    "app.tasks.crawler_tasks.discover_businesses_task"
+                                } else {
+                                    if id == 8 {
+                                        "app.tasks.crawler_tasks.poll_to_analyze_task"
+                                    } else {
+                                        if id == 9 {
+                                            "app.tasks.crawler_tasks.poll_to_crawl_task"
+                                        } else {
+                                            if id == 10 {
+                                                "app.tasks.account_tasks.cleanup_deactivated_accounts"
+                                            } else {
+                                                if id == 11 {
+                                                    "app.tasks.payment_tasks.cancel_stale_pending_payments"
+                                                } else {
+                                                    if id == 12 {
+                                                        "app.tasks.extraction_tasks.extract_documents_task"
+                                                    } else {
+                                                        "app.tasks.identity_tasks.verify_identity_task"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The retry policy a task was declared with.
+///
+/// Transcribed from the decorators: the auth-email, image, identity and
+/// crawler tasks carry `max_retries=3, default_retry_delay=60`; deep analysis
+/// and extraction carry `max_retries=2` with longer delays; the bare
+/// `@celery_app.task` tasks get no retries at all.
+pub fn policy_of(take id: Int) -> RetryPolicy {
+    if id == 0 || id == 1 {
+        policy_fixed(3, 60)
+    } else {
+        if id == 3 {
+            // run_deep_analysis: max_retries=2, default_retry_delay=180
+            policy_fixed(2, 180)
+        } else {
+            if id == 5 || id == 6 || id == 13 {
+                policy_fixed(3, 60)
+            } else {
+                if id == 7 {
+                    // discover_businesses: max_retries=2, default_retry_delay=120
+                    policy_fixed(2, 120)
+                } else {
+                    if id == 12 {
+                        // extraction: max_retries=2, default_retry_delay=120
+                        policy_fixed(2, 120)
+                    } else {
+                        policy_none()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The queue a registered task is routed to -- the registry composed with the
+/// router, which is exactly what Celery does when it sends a message.
+pub fn queue_for(take id: Int, take dev: Bool) -> Queue {
+    route_of(default_table(dev), name_of(id))
+}
+
+spec name_of {
+    then name_of(id_run_deep_analysis()) == "app.tasks.analysis_tasks.run_deep_analysis_task";
+    then name_of(id_crawl_site()) == "app.tasks.crawler_tasks.crawl_site_task";
+    then name_of(id_verify_identity()) == "app.tasks.identity_tasks.verify_identity_task";
+}
+
+spec policy_of {
+    // The email tasks retry three times, a minute apart.
+    then task::retry_delay(policy_of(id_send_verification_email()), 0) == 60;
+    // Deep analysis waits three minutes and only twice.
+    then task::retry_delay(policy_of(id_run_deep_analysis()), 0) == 180;
+    // A bare task does not retry.
+    then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_scan_expired_postings()));
+    then task::can_retry(task::new_task(1, 0, 0), policy_of(id_process_image()));
+}
+
+spec "every registered task routes to a real queue" {
+    // The registry and the router agree across the whole catalogue: each of
+    // the fourteen names resolves, and deep analysis honours the dev split.
+    then routing::queue_code(queue_for(id_send_verification_email(), true)) == 1;
+    then routing::queue_code(queue_for(id_scan_expired_postings(), true)) == 2;
+    then routing::queue_code(queue_for(id_process_image(), true)) == 3;
+    then routing::queue_code(queue_for(id_crawl_site(), true)) == 6;
+    then routing::queue_code(queue_for(id_extract_documents(), true)) == 7;
+    then routing::queue_code(queue_for(id_cleanup_deactivated_accounts(), true)) == 0;
+    then routing::queue_code(queue_for(id_cancel_stale_payments(), true)) == 0;
+    then routing::queue_code(queue_for(id_verify_identity(), true)) == 0;
+    // The poll task that runs on the analysis side, not the crawler side.
+    then routing::queue_code(queue_for(id_poll_to_analyze(), true)) == 4;
+    then routing::queue_code(queue_for(id_poll_to_crawl(), true)) == 6;
+    // Deep analysis: llm_queue in development, analysis_queue in production.
+    then routing::queue_code(queue_for(id_run_deep_analysis(), true)) == 5;
+    then routing::queue_code(queue_for(id_run_deep_analysis(), false)) == 4;
+}

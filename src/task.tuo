@@ -1,0 +1,282 @@
+module task;
+
+// task — the unit of work, its state machine, and its retry policy.
+//
+// This is the tuonelang model of what Celery calls a *task instance*: the
+// message a producer enqueues, carried through PENDING -> STARTED ->
+// SUCCESS / RETRY / FAILURE by a worker. In Celery those states are strings
+// in a result backend; here they are an `enum`, so the compiler enforces
+// exhaustive handling (T0007) and an impossible transition cannot be spelled.
+//
+// The retry policy mirrors the decorator arguments the Python codebase
+// actually uses -- `max_retries` and `default_retry_delay` -- plus the
+// exponential `retry_backoff` Celery offers. A task that has exhausted its
+// retries goes to FAILURE, never back to RETRY; `next_state` is the single
+// place that decision is made, and its spec pins it.
+
+/// Where a task instance is in its lifecycle.
+///
+/// The four states the engine drives, matching Celery's own names. `Retry` is
+/// a distinct state rather than a flavour of failure, because a retrying task
+/// is still owed work by the queue.
+pub enum State {
+    Pending,
+    Started,
+    Success,
+    Retry,
+    Failure,
+}
+
+/// The outcome a worker reports after executing a task body.
+pub enum Outcome {
+    Ok,
+    Failed,
+}
+
+/// How many times a task may be retried, and how long to wait between tries.
+///
+/// `base_delay_secs` is Celery's `default_retry_delay`. When `backoff` is
+/// true the delay doubles each attempt (Celery's `retry_backoff`), capped at
+/// `max_delay_secs` so an unlucky task cannot be scheduled past the horizon.
+pub struct RetryPolicy {
+    max_retries: Int,
+    base_delay_secs: Int,
+    backoff: Bool,
+    max_delay_secs: Int,
+}
+
+/// A task instance in flight: the message plus its mutable progress.
+///
+/// `name_id` identifies the registered task (the engine indexes the registry
+/// by this id rather than by a dotted string, because tuonelang v0 has no
+/// dynamic dispatch by name -- see `registry.tuo`). `arg` is the single
+/// integer payload the body receives; a real Celery message carries JSON, and
+/// `payload.tuo` shows that path.
+pub struct Task {
+    id: Int,
+    name_id: Int,
+    arg: Int,
+    retries: Int,
+    state: State,
+    eta_secs: Int,
+}
+
+/// The default policy: no retries at all, which is Celery's own default for a
+/// bare `@celery_app.task`.
+pub fn policy_none() -> RetryPolicy {
+    RetryPolicy { max_retries: 0, base_delay_secs: 0, backoff: false, max_delay_secs: 0 }
+}
+
+/// A fixed-delay policy -- `@celery_app.task(max_retries=n, default_retry_delay=d)`,
+/// the shape used by the auth-email, image, identity, and crawler tasks.
+pub fn policy_fixed(take max_retries: Int, take delay_secs: Int) -> RetryPolicy {
+    RetryPolicy { max_retries: max_retries, base_delay_secs: delay_secs, backoff: false, max_delay_secs: delay_secs }
+}
+
+/// An exponential-backoff policy -- Celery's `retry_backoff=True`, with the
+/// doubling capped so the delay stays bounded.
+pub fn policy_backoff(take max_retries: Int, take delay_secs: Int, take cap_secs: Int) -> RetryPolicy {
+    RetryPolicy { max_retries: max_retries, base_delay_secs: delay_secs, backoff: true, max_delay_secs: cap_secs }
+}
+
+/// A freshly enqueued task instance: PENDING, unretried, due immediately.
+pub fn new_task(take id: Int, take name_id: Int, take arg: Int) -> Task {
+    Task { id: id, name_id: name_id, arg: arg, retries: 0, state: State::Pending, eta_secs: 0 }
+}
+
+/// A task instance scheduled for a future time -- Celery's `apply_async(eta=)`
+/// / `countdown=`. The beat scheduler produces these.
+pub fn new_task_at(take id: Int, take name_id: Int, take arg: Int, take eta_secs: Int) -> Task {
+    Task { id: id, name_id: name_id, arg: arg, retries: 0, state: State::Pending, eta_secs: eta_secs }
+}
+
+/// A state's stable numeric code, so specs can compare scalars (specs compare
+/// Int/Bool/Str, never enums directly).
+pub fn state_code(in s: State) -> Int {
+    match s {
+        State::Pending => 0,
+        State::Started => 1,
+        State::Success => 2,
+        State::Retry => 3,
+        State::Failure => 4,
+    }
+}
+
+/// The state for a numeric code -- the inverse of `state_code`, so a state
+/// can round-trip when a task value is rebuilt from a borrow.
+pub fn state_of_code(take code: Int) -> State {
+    if code == 0 {
+        State::Pending
+    } else {
+        if code == 1 {
+            State::Started
+        } else {
+            if code == 2 {
+                State::Success
+            } else {
+                if code == 3 {
+                    State::Retry
+                } else {
+                    State::Failure
+                }
+            }
+        }
+    }
+}
+
+/// Whether a state is terminal -- no further work is owed.
+pub fn is_terminal(in s: State) -> Bool {
+    match s {
+        State::Pending => false,
+        State::Started => false,
+        State::Success => true,
+        State::Retry => false,
+        State::Failure => true,
+    }
+}
+
+/// Whether this task may be retried once more under `policy`.
+pub fn can_retry(in t: Task, in policy: RetryPolicy) -> Bool {
+    t.retries < policy.max_retries
+}
+
+/// The delay before attempt `retries + 1`, in seconds.
+///
+/// Fixed policies return `base_delay_secs` unchanged. Backoff policies double
+/// it once per retry already made, saturating at `max_delay_secs` -- the
+/// doubling is done by repeated addition rather than a shift so an absurd
+/// retry count cannot reach the shift-amount trap.
+pub fn retry_delay(in policy: RetryPolicy, take retries: Int) -> Int {
+    if policy.backoff {
+        var delay = policy.base_delay_secs;
+        var i = 0;
+        while i < retries {
+            if delay >= policy.max_delay_secs {
+                delay = policy.max_delay_secs;
+                i = retries;
+            } else {
+                delay = delay + delay;
+                i = i + 1;
+            }
+        }
+        if delay > policy.max_delay_secs {
+            policy.max_delay_secs
+        } else {
+            delay
+        }
+    } else {
+        policy.base_delay_secs
+    }
+}
+
+/// The state a task moves to after a worker reports `outcome`.
+///
+/// The single decision point of the lifecycle: success is terminal, and a
+/// failure becomes RETRY only while the policy still allows one -- otherwise
+/// FAILURE. Celery's `self.retry()` raising past `max_retries` is exactly
+/// this fall-through.
+pub fn next_state(in t: Task, in policy: RetryPolicy, in outcome: Outcome) -> State {
+    match outcome {
+        Outcome::Ok => State::Success,
+        Outcome::Failed => if can_retry(t, policy) {
+            State::Retry
+        } else {
+            State::Failure
+        },
+    }
+}
+
+/// Mark a task as picked up by a worker.
+pub fn start(in t: Task) -> Task {
+    Task { id: t.id, name_id: t.name_id, arg: t.arg, retries: t.retries, state: State::Started, eta_secs: t.eta_secs }
+}
+
+/// Apply an outcome, producing the task's next incarnation.
+///
+/// On RETRY the attempt counter advances and the task is re-dated by
+/// `retry_delay` from `now_secs`, which is what puts it back on the queue at
+/// the right time. On a terminal state the task keeps its position.
+pub fn apply_outcome(in t: Task, in policy: RetryPolicy, in outcome: Outcome, take now_secs: Int) -> Task {
+    let next = next_state(t, policy, outcome);
+    match next {
+        State::Retry => Task { id: t.id, name_id: t.name_id, arg: t.arg, retries: t.retries + 1, state: State::Retry, eta_secs: now_secs + retry_delay(policy, t.retries) },
+        State::Pending => retagged(t, next),
+        State::Started => retagged(t, next),
+        State::Success => retagged(t, next),
+        State::Failure => retagged(t, next),
+    }
+}
+
+/// The same task carrying a new state, with every other field preserved.
+fn retagged(in t: Task, in s: State) -> Task {
+    Task { id: t.id, name_id: t.name_id, arg: t.arg, retries: t.retries, state: s, eta_secs: t.eta_secs }
+}
+
+/// Whether a task is due to run at `now_secs` -- its ETA has arrived.
+pub fn is_due(in t: Task, take now_secs: Int) -> Bool {
+    t.eta_secs <= now_secs
+}
+
+spec state_code {
+    then state_code(State::Pending) == 0;
+    // Codes round-trip back into states.
+    then state_code(state_of_code(3)) == 3;
+    then state_code(state_of_code(4)) == 4;
+    then state_code(State::Success) == 2;
+    then state_code(State::Failure) == 4;
+}
+
+spec is_terminal {
+    then is_terminal(State::Success);
+    then is_terminal(State::Failure);
+    then !is_terminal(State::Pending);
+    then !is_terminal(State::Retry);
+}
+
+spec can_retry {
+    then can_retry(new_task(1, 0, 0), policy_fixed(3, 60));
+    then !can_retry(new_task(1, 0, 0), policy_none());
+}
+
+spec retry_delay {
+    // A fixed policy is flat, whatever the attempt.
+    then retry_delay(policy_fixed(3, 60), 0) == 60;
+    then retry_delay(policy_fixed(3, 60), 2) == 60;
+    // Backoff doubles per attempt already made, then saturates at the cap.
+    then retry_delay(policy_backoff(5, 10, 100), 0) == 10;
+    then retry_delay(policy_backoff(5, 10, 100), 1) == 20;
+    then retry_delay(policy_backoff(5, 10, 100), 2) == 40;
+    then retry_delay(policy_backoff(5, 10, 100), 4) == 100;
+}
+
+spec next_state {
+    // Success is terminal regardless of the policy.
+    then state_code(next_state(new_task(1, 0, 0), policy_none(), Outcome::Ok)) == 2;
+    // A failure retries while the budget allows, and fails once it does not.
+    then state_code(next_state(new_task(1, 0, 0), policy_fixed(3, 60), Outcome::Failed)) == 3;
+    then state_code(next_state(new_task(1, 0, 0), policy_none(), Outcome::Failed)) == 4;
+}
+
+spec "a retry advances the attempt counter and re-dates the task" {
+    when let t = new_task(7, 0, 0);
+    when let p = policy_fixed(3, 60);
+    when let after = apply_outcome(t, p, Outcome::Failed, 1000);
+    then after.retries == 1;
+    then after.eta_secs == 1060;
+    then state_code(after.state) == 3;
+}
+
+spec "retries exhaust into FAILURE rather than looping forever" {
+    when let p = policy_fixed(1, 5);
+    when let first = apply_outcome(new_task(7, 0, 0), p, Outcome::Failed, 0);
+    when let second = apply_outcome(first, p, Outcome::Failed, 100);
+    then state_code(first.state) == 3;
+    then state_code(second.state) == 4;
+    then second.retries == 1;
+}
+
+spec is_due {
+    then is_due(new_task(1, 0, 0), 0);
+    then !is_due(new_task_at(1, 0, 0, 500), 100);
+    then is_due(new_task_at(1, 0, 0, 500), 500);
+}

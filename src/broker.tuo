@@ -1,0 +1,269 @@
+module broker;
+
+// broker — the message store the producers write to and the workers drain.
+//
+// Celery's broker is Redis or AMQP: a set of named lists, one per queue, each
+// FIFO. This module is that structure as a value -- eight FIFO lanes plus the
+// delivery rules that make Celery's behaviour what it is:
+//
+//   * `worker_prefetch_multiplier=1` -- a worker reserves ONE message at a
+//     time, so a slow task cannot leave a batch of messages stranded behind
+//     it in a local buffer. `reserve` hands out exactly one.
+//   * `task_acks_late=True` -- the message is acknowledged AFTER the body
+//     returns, not on delivery. So a reserved-but-unacked message is still
+//     owned by the broker, and `requeue_unacked` returns it if the worker
+//     dies. That is the setting that makes redelivery-on-crash work, and
+//     `a lost worker's message returns to its queue` proves it here.
+//   * an ETA is honoured: a task dated in the future is skipped, not popped,
+//     which is how retries and `apply_async(countdown=)` wait their turn.
+//
+// The eight lanes are indexed by `routing::queue_code`, so a message's lane
+// is a total function of its route -- there is no way to enqueue into a queue
+// that does not exist.
+
+import routing::Queue;
+import routing::queue_code;
+import routing::queue_of_code;
+import task::Task;
+import task::is_due;
+
+/// The number of lanes -- one per `routing::Queue`.
+pub fn lane_count() -> Int {
+    8
+}
+
+/// The broker: every queue's pending messages, plus the reserved-but-unacked
+/// set that `task_acks_late` requires.
+///
+/// `lanes` is a flat `Array[Task]` carrying every queued message; each task's
+/// lane is derived from its own route rather than stored separately, so a
+/// message cannot drift into the wrong lane. `unacked` holds messages handed
+/// to a worker that have not yet been acknowledged.
+pub struct Broker {
+    lanes: Array[Task],
+    lane_of: Array[Int],
+    unacked: Array[Task],
+    unacked_lane: Array[Int],
+}
+
+/// An empty broker.
+pub fn empty() -> Broker {
+    Broker { lanes: std::array::empty(), lane_of: std::array::empty(), unacked: std::array::empty(), unacked_lane: std::array::empty() }
+}
+
+/// Publish a message onto `queue`. FIFO: it goes to the back.
+pub fn publish(mut b: Broker, in t: Task, in queue: Queue) -> () {
+    std::array::push(b.lanes, copy_task(t));
+    std::array::push(b.lane_of, queue_code(queue));
+}
+
+/// The number of messages waiting on `queue`.
+pub fn depth(in b: Broker, in queue: Queue) -> Int {
+    let want = queue_code(queue);
+    var n = 0;
+    var i = 0;
+    while i < std::array::len(b.lane_of) {
+        if std::array::get(b.lane_of, i) == want {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+/// The total number of messages waiting across every queue.
+pub fn total_depth(in b: Broker) -> Int {
+    std::array::len(b.lanes)
+}
+
+/// The number of delivered-but-unacknowledged messages.
+pub fn unacked_count(in b: Broker) -> Int {
+    std::array::len(b.unacked)
+}
+
+/// The index of the first message on `queue` that is due at `now_secs`, or -1.
+///
+/// FIFO order with an ETA gate: the earliest-published due message wins, and
+/// a message dated in the future is stepped over rather than blocking the
+/// lane behind it.
+pub fn peek_index(in b: Broker, in queue: Queue, take now_secs: Int) -> Int {
+    let want = queue_code(queue);
+    var found = 0 - 1;
+    var i = 0;
+    let n = std::array::len(b.lanes);
+    while i < n {
+        if found < 0 && std::array::get(b.lane_of, i) == want {
+            let t = std::array::get(b.lanes, i);
+            if is_due(t, now_secs) {
+                found = i;
+            }
+        }
+        i = i + 1;
+    }
+    found
+}
+
+/// Reserve one due message from `queue`, moving it to the unacked set.
+///
+/// This is the `worker_prefetch_multiplier=1` delivery: exactly one message
+/// leaves the queue, and because `task_acks_late` is on it is held as unacked
+/// rather than dropped. Returns `None` when the queue has nothing due.
+pub fn reserve(mut b: Broker, in queue: Queue, take now_secs: Int) -> Option[Task] {
+    let at = peek_index(b, queue, now_secs);
+    if at < 0 {
+        None
+    } else {
+        let t = std::array::get(b.lanes, at);
+        let lane = std::array::get(b.lane_of, at);
+        remove_at(b.lanes, b.lane_of, at);
+        std::array::push(b.unacked, copy_task(t));
+        std::array::push(b.unacked_lane, lane);
+        Some { value: copy_task(t) }
+    }
+}
+
+/// Acknowledge a reserved message, dropping it for good.
+///
+/// Called after the body returns -- the late ack. Returns whether the message
+/// was actually outstanding.
+pub fn ack(mut b: Broker, take task_id: Int) -> Bool {
+    let at = unacked_index(b, task_id);
+    if at < 0 {
+        false
+    } else {
+        remove_at(b.unacked, b.unacked_lane, at);
+        true
+    }
+}
+
+/// Return every unacknowledged message to the back of its queue.
+///
+/// What the broker does when a worker dies mid-task under `task_acks_late`:
+/// nothing was acked, so nothing is lost.
+pub fn requeue_unacked(mut b: Broker) -> Int {
+    var moved = 0;
+    while std::array::len(b.unacked) > 0 {
+        let t = std::array::get(b.unacked, 0);
+        let lane = std::array::get(b.unacked_lane, 0);
+        remove_at(b.unacked, b.unacked_lane, 0);
+        std::array::push(b.lanes, copy_task(t));
+        std::array::push(b.lane_of, lane);
+        moved = moved + 1;
+    }
+    moved
+}
+
+/// The position of `task_id` in the unacked set, or -1.
+fn unacked_index(in b: Broker, take task_id: Int) -> Int {
+    var found = 0 - 1;
+    var i = 0;
+    while i < std::array::len(b.unacked) {
+        if found < 0 {
+            let t = std::array::get(b.unacked, i);
+            if t.id == task_id {
+                found = i;
+            }
+        }
+        i = i + 1;
+    }
+    found
+}
+
+/// Drop index `at` from a task array and its parallel lane array, preserving
+/// the order of everything else -- FIFO must survive a removal.
+fn remove_at(mut tasks: Array[Task], mut lanes: Array[Int], take at: Int) -> () {
+    var i = at;
+    let n = std::array::len(tasks);
+    while i + 1 < n {
+        std::array::set(tasks, i, std::array::get(tasks, i + 1));
+        std::array::set(lanes, i, std::array::get(lanes, i + 1));
+        i = i + 1;
+    }
+    let _ = std::array::pop(tasks);
+    let _ = std::array::pop(lanes);
+}
+
+/// A copy of a borrowed task -- structs are moved by `take`, so a borrowed
+/// task is rebuilt to be stored.
+pub fn copy_task(in t: Task) -> Task {
+    Task { id: t.id, name_id: t.name_id, arg: t.arg, retries: t.retries, state: task::state_of_code(task::state_code(t.state)), eta_secs: t.eta_secs }
+}
+
+spec "publishing routes each message to its own lane" {
+    when var b = empty();
+    when let _a = publish(b, task::new_task(1, 0, 0), Queue::User);
+    when let _c = publish(b, task::new_task(2, 0, 0), Queue::Image);
+    when let _d = publish(b, task::new_task(3, 0, 0), Queue::User);
+    then depth(b, Queue::User) == 2;
+    then depth(b, Queue::Image) == 1;
+    then depth(b, Queue::Crawler) == 0;
+    then total_depth(b) == 3;
+}
+
+spec "a queue is FIFO" {
+    when var b = empty();
+    when let _a = publish(b, task::new_task(11, 0, 0), Queue::User);
+    when let _c = publish(b, task::new_task(22, 0, 0), Queue::User);
+    when let first = reserve(b, Queue::User, 0);
+    when let second = reserve(b, Queue::User, 0);
+    then task_id_or(first, 0 - 1) == 11;
+    then task_id_or(second, 0 - 1) == 22;
+}
+
+spec "prefetch of one: reserving takes exactly one message" {
+    when var b = empty();
+    when let _a = publish(b, task::new_task(1, 0, 0), Queue::User);
+    when let _c = publish(b, task::new_task(2, 0, 0), Queue::User);
+    when let _got = reserve(b, Queue::User, 0);
+    then depth(b, Queue::User) == 1;
+    then unacked_count(b) == 1;
+}
+
+spec "an ETA in the future is skipped, not popped" {
+    when var b = empty();
+    when let _a = publish(b, task::new_task_at(1, 0, 0, 500), Queue::User);
+    when let _c = publish(b, task::new_task(2, 0, 0), Queue::User);
+    // At t=0 only the undated message is due, even though it is second in line.
+    when let got = reserve(b, Queue::User, 0);
+    then task_id_or(got, 0 - 1) == 2;
+    // The dated one stays put until its time comes.
+    when let early = reserve(b, Queue::User, 100);
+    then task_id_or(early, 0 - 1) == 0 - 1;
+    when let late = reserve(b, Queue::User, 500);
+    then task_id_or(late, 0 - 1) == 1;
+}
+
+spec "late ack: a lost worker's message returns to its queue" {
+    when var b = empty();
+    when let _a = publish(b, task::new_task(9, 0, 0), Queue::Analysis);
+    when let _got = reserve(b, Queue::Analysis, 0);
+    // Delivered but not acked: the queue looks empty, yet nothing is lost.
+    then depth(b, Queue::Analysis) == 0;
+    then unacked_count(b) == 1;
+    // The worker dies before acking, so the broker takes the message back.
+    when let moved = requeue_unacked(b);
+    then moved == 1;
+    then depth(b, Queue::Analysis) == 1;
+    then unacked_count(b) == 0;
+}
+
+spec ack {
+    when var b = empty();
+    when let _a = publish(b, task::new_task(5, 0, 0), Queue::User);
+    when let _got = reserve(b, Queue::User, 0);
+    when let acked = ack(b, 5);
+    then acked;
+    then unacked_count(b) == 0;
+    // An acked message is gone: requeueing brings nothing back.
+    then requeue_unacked(b) == 0;
+    // Acking an unknown id is a no-op, not a trap.
+    then !ack(b, 404);
+}
+
+/// The id of an optional task, or `fallback` -- specs compare scalars.
+fn task_id_or(in o: Option[Task], take fallback: Int) -> Int {
+    match o {
+        Some { value } => value.id,
+        None => fallback,
+    }
+}

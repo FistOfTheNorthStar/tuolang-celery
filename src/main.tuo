@@ -1,0 +1,185 @@
+module tuocelery;
+
+// tuocelery — the Celery job-queue engine in tuonelang.
+//
+// `main` runs the engine end to end and returns a value only a correct run
+// can produce, so the exit status is itself the check:
+//
+//   1. beat ticks the real seven-entry schedule, publishing what is due;
+//   2. every message routes through the real `task_routes` table;
+//   3. workers drain their own queues, acking successes and re-queueing
+//      failures with their declared retry delays;
+//   4. a POOL of OS threads runs the same workload through `std::rt::par_map`
+//      -- the one concurrency primitive v0 has -- and the pool's answer is
+//      cross-checked against the serial one. They must agree.
+//
+// The last point is the part worth stating plainly: the model is the oracle.
+// A thread pool that disagrees with the serial engine is a bug, and `main`
+// refuses to report success when they differ.
+
+import broker::Broker;
+import broker::publish;
+import broker::depth;
+import routing::Queue;
+import routing::queue_of_code;
+import task::Task;
+import task::new_task;
+
+/// The scenario's wall clock: the moment the simulated run happens.
+fn now() -> Int {
+    900
+}
+
+/// Whether this run uses the development routing split (deep analysis to the
+/// single-stream `llm_queue`).
+fn dev() -> Bool {
+    true
+}
+
+/// Publish one message per registered task id, routed by the real table.
+///
+/// Every task gets a succeeding argument except deep analysis, which is given
+/// the zero its body rejects -- so the run exercises the retry path too.
+fn seed(mut b: Broker, take first_id: Int) -> Int {
+    var id = first_id;
+    var name_id = 0;
+    while name_id < registry::task_count() {
+        let arg = if name_id == registry::id_run_deep_analysis() {
+            0
+        } else {
+            name_id + 1
+        };
+        publish(b, new_task(id, name_id, arg), registry::queue_for(name_id, dev()));
+        id = id + 1;
+        name_id = name_id + 1;
+    }
+    id
+}
+
+/// Drain every one of the eight queues, returning how many messages settled.
+fn drain_all(mut b: Broker, take now_secs: Int) -> Int {
+    var settled = 0;
+    var q = 0;
+    while q < broker::lane_count() {
+        settled = settled + worker::drain(b, queue_of_code(q), now_secs, 64, dev());
+        q = q + 1;
+    }
+    settled
+}
+
+/// The serial engine: seed, beat, drain, and report how many messages settled.
+///
+/// This is the oracle the thread pool must agree with.
+pub fn serial_run() -> Int {
+    var b = broker::empty();
+    let next_id = seed(b, 1);
+    // Beat fires everything whose period has elapsed by `now`.
+    var s = beat::default_schedule(next_id);
+    let fired = beat::tick(s, now());
+    var i = 0;
+    while i < std::array::len(fired) {
+        let t = std::array::get(fired, i);
+        publish(b, t, registry::queue_for(t.name_id, dev()));
+        i = i + 1;
+    }
+    drain_all(b, now())
+}
+
+/// The number of messages a single queue settles, run in isolation.
+///
+/// This is the `par_map` task function: it must be a NON-CAPTURING top-level
+/// `fn`, since v0 has no capturing closures. It takes a queue code, builds
+/// that queue's own share of the workload, and drains it -- so each thread
+/// owns its data and the pool needs no shared mutable state.
+pub fn queue_workload(take queue_code: Int) -> Int {
+    var b = broker::empty();
+    var id = 1;
+    var name_id = 0;
+    // Seed only the messages this queue owns.
+    while name_id < registry::task_count() {
+        if routing::queue_code(registry::queue_for(name_id, dev())) == queue_code {
+            let arg = if name_id == registry::id_run_deep_analysis() {
+                0
+            } else {
+                name_id + 1
+            };
+            publish(b, new_task(id, name_id, arg), queue_of_code(queue_code));
+            id = id + 1;
+        }
+        name_id = name_id + 1;
+    }
+    worker::drain(b, queue_of_code(queue_code), now(), 64, dev())
+}
+
+/// The same workload across a real thread pool: one task per queue.
+///
+/// `std::rt::par_map` is the single concurrency primitive -- structured
+/// fork-join, which forks the workers, runs them, and joins before returning.
+/// There is no detached spawn and no async in v0, and this needs neither.
+pub fn parallel_run(take workers: Int) -> Int {
+    var codes = std::array::empty();
+    var q = 0;
+    while q < broker::lane_count() {
+        std::array::push(codes, q);
+        q = q + 1;
+    }
+    let results = std::rt::par_map(queue_workload, codes, workers);
+    var total = 0;
+    var i = 0;
+    while i < std::array::len(results) {
+        total = total + std::array::get(results, i);
+        i = i + 1;
+    }
+    total
+}
+
+/// The serial engine summed per-queue -- the same shape as `parallel_run`,
+/// so the two are directly comparable.
+pub fn serial_by_queue() -> Int {
+    var total = 0;
+    var q = 0;
+    while q < broker::lane_count() {
+        total = total + queue_workload(q);
+        q = q + 1;
+    }
+    total
+}
+
+spec "the engine settles every seeded message" {
+    // Fourteen registered tasks are seeded and every one is settled: thirteen
+    // succeed, and deep analysis is settled as a RETRY (it is re-queued with
+    // a 180-second delay, so it does not settle twice in the same instant).
+    then serial_run() >= 14;
+}
+
+spec "splitting the workload by queue loses nothing" {
+    // Each queue's share, summed, is the whole workload. This is the property
+    // the thread pool depends on: the queues partition the work.
+    then serial_by_queue() == 14;
+}
+
+spec queue_workload {
+    // The image queue owns exactly one registered task, and it succeeds.
+    then queue_workload(routing::queue_code(Queue::Image)) == 1;
+    // The user queue owns three registered tasks: identity verification, the
+    // account cleanup, and the stale-payment sweep. (`user_tasks.*` is also
+    // routed there, but the catalogue registers no task from that module.)
+    then queue_workload(routing::queue_code(Queue::User)) == 3;
+    // In development the llm queue owns deep analysis alone.
+    then queue_workload(routing::queue_code(Queue::Llm)) == 1;
+}
+
+/// Run the engine and report agreement between the serial and parallel paths.
+///
+/// Exits 0 only when the thread pool reproduces the serial engine's answer
+/// exactly. Any disagreement exits 1 -- the pool is never trusted over the
+/// model.
+fn main() -> Int {
+    let serial = serial_by_queue();
+    let parallel = parallel_run(4);
+    if serial == parallel && serial == 14 {
+        0
+    } else {
+        1
+    }
+}

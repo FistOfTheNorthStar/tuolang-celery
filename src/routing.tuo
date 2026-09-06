@@ -1,0 +1,264 @@
+module routing;
+
+// routing — `task_routes`: which queue a task name is sent to.
+//
+// Celery matches a task's dotted name against the `task_routes` table and
+// sends it to the first matching queue. The table in `app/celery_config.py`
+// relies on ORDER: `analysis_tasks.run_deep_analysis_task` is listed *before*
+// `analysis_tasks.*` precisely so the exact name wins over the glob. Its own
+// comment says so -- "More specific than the glob below, so it must come
+// first."
+//
+// That ordering dependency is a footgun in a dict-shaped config. Here the
+// rule is explicit instead: `route_of` scores every entry and takes the most
+// specific match, so an exact route beats a prefix glob no matter what order
+// the table is built in. `most_specific_wins` pins that.
+
+/// The eight queues the deployment actually runs.
+///
+/// Celery queue names are strings; making them an enum means a typo is a
+/// compile error (R0002) rather than a task that silently never runs -- the
+/// classic Celery misrouting bug.
+pub enum Queue {
+    User,
+    Notification,
+    Questionnaire,
+    Image,
+    Analysis,
+    Llm,
+    Crawler,
+    Extraction,
+}
+
+/// One `task_routes` entry: a pattern and the queue it selects.
+///
+/// `is_glob` marks the `module.*` form. A glob matches any name starting with
+/// `pattern`; an exact entry matches only the whole name.
+pub struct Route {
+    pattern: String,
+    is_glob: Bool,
+    queue: Queue,
+}
+
+/// A queue's stable numeric code, for scalar comparison in specs.
+pub fn queue_code(in q: Queue) -> Int {
+    match q {
+        Queue::User => 0,
+        Queue::Notification => 1,
+        Queue::Questionnaire => 2,
+        Queue::Image => 3,
+        Queue::Analysis => 4,
+        Queue::Llm => 5,
+        Queue::Crawler => 6,
+        Queue::Extraction => 7,
+    }
+}
+
+/// A queue's Celery name, as it appears in the broker.
+pub fn queue_name(in q: Queue) -> String {
+    match q {
+        Queue::User => std::string::concat("user", "_queue"),
+        Queue::Notification => std::string::concat("notification", "_queue"),
+        Queue::Questionnaire => std::string::concat("questionnaire", "_queue"),
+        Queue::Image => std::string::concat("image", "_queue"),
+        Queue::Analysis => std::string::concat("analysis", "_queue"),
+        Queue::Llm => std::string::concat("llm", "_queue"),
+        Queue::Crawler => std::string::concat("crawler", "_queue"),
+        Queue::Extraction => std::string::concat("extraction", "_queue"),
+    }
+}
+
+/// The queue for a numeric code, so a code can round-trip back to a `Queue`.
+pub fn queue_of_code(take code: Int) -> Queue {
+    if code == 0 {
+        Queue::User
+    } else {
+        if code == 1 {
+            Queue::Notification
+        } else {
+            if code == 2 {
+                Queue::Questionnaire
+            } else {
+                if code == 3 {
+                    Queue::Image
+                } else {
+                    if code == 4 {
+                        Queue::Analysis
+                    } else {
+                        if code == 5 {
+                            Queue::Llm
+                        } else {
+                            if code == 6 {
+                                Queue::Crawler
+                            } else {
+                                Queue::Extraction
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An exact-name route.
+pub fn exact(in pattern: Str, in q: Queue) -> Route {
+    Route { pattern: std::string::concat(pattern, ""), is_glob: false, queue: to_queue(q) }
+}
+
+/// A `module.*` prefix route. Pass the prefix WITHOUT the trailing `*`.
+pub fn glob(in pattern: Str, in q: Queue) -> Route {
+    Route { pattern: std::string::concat(pattern, ""), is_glob: true, queue: to_queue(q) }
+}
+
+/// Copy a borrowed queue into an owned one (enums are scalar-shaped here).
+fn to_queue(in q: Queue) -> Queue {
+    queue_of_code(queue_code(q))
+}
+
+/// Whether `s` begins with `prefix`, compared byte by byte.
+///
+/// `std::str::len` and `byte_at` are compiler *builtins* (the primitive `Str`
+/// layer), unlike the `std::str` algorithm module, which is a stdlib source
+/// file a program must be compiled alongside. Building this one predicate on
+/// the builtins keeps the engine a self-contained set of inputs.
+pub fn starts_with(in s: Str, in prefix: Str) -> Bool {
+    let plen = std::str::len(prefix);
+    if plen > std::str::len(s) {
+        false
+    } else {
+        var i = 0;
+        var ok = true;
+        while i < plen {
+            if std::str::byte_at(s, i) != std::str::byte_at(prefix, i) {
+                ok = false;
+                i = plen;
+            } else {
+                i = i + 1;
+            }
+        }
+        ok
+    }
+}
+
+/// Whether `name` matches `r`, and how specifically.
+///
+/// Returns the match's specificity score: -1 for no match, and otherwise the
+/// number of characters the pattern pinned down. An exact match scores the
+/// full name length, so it always outranks a prefix glob of the same family.
+pub fn match_score(in r: Route, in name: Str) -> Int {
+    let pat = std::string::as_str(r.pattern);
+    if r.is_glob {
+        if starts_with(name, pat) {
+            std::str::len(pat)
+        } else {
+            0 - 1
+        }
+    } else {
+        if name == pat {
+            std::str::len(name)
+        } else {
+            0 - 1
+        }
+    }
+}
+
+/// The queue a task name routes to: the most specific matching route.
+///
+/// Ties cannot arise between an exact and a glob route for the same name,
+/// because the exact match always scores the full length. When nothing
+/// matches, Celery falls back to the default queue -- here `Queue::User`,
+/// mirroring `task_default_queue`.
+pub fn route_of(in table: Array[Route], in name: Str) -> Queue {
+    var best_score = 0 - 1;
+    var best_code = queue_code(Queue::User);
+    var i = 0;
+    let n = std::array::len(table);
+    while i < n {
+        let r = std::array::get(table, i);
+        let score = match_score(r, name);
+        if score > best_score {
+            best_score = score;
+            best_code = queue_code(r.queue);
+        }
+        i = i + 1;
+    }
+    queue_of_code(best_code)
+}
+
+/// The deployment's real routing table, transcribed from `celery_config.py`.
+///
+/// Note `run_deep_analysis_task`: in development it goes to the single-stream
+/// `llm_queue` (a local vLLM serving one request at a time), in production to
+/// the concurrent `analysis_queue`. `dev` selects between them, exactly as
+/// the `_DEEP_ANALYSIS_QUEUE` ternary does.
+pub fn default_table(take dev: Bool) -> Array[Route] {
+    var t = std::array::empty();
+    std::array::push(t, glob("app.tasks.user_tasks.", Queue::User));
+    std::array::push(t, glob("app.tasks.auth_email_tasks.", Queue::Notification));
+    std::array::push(t, glob("app.tasks.match_tasks.", Queue::Questionnaire));
+    std::array::push(t, glob("app.tasks.notification_tasks.", Queue::Notification));
+    std::array::push(t, glob("app.tasks.image_tasks.", Queue::Image));
+    // The exact route that must beat the glob below it.
+    let deep = if dev {
+        Queue::Llm
+    } else {
+        Queue::Analysis
+    };
+    std::array::push(t, exact("app.tasks.analysis_tasks.run_deep_analysis_task", deep));
+    std::array::push(t, glob("app.tasks.analysis_tasks.", Queue::Analysis));
+    std::array::push(t, glob("app.tasks.crawler_tasks.", Queue::Crawler));
+    // Two crawler tasks that are polled from the analysis side instead.
+    std::array::push(t, exact("app.tasks.crawler_tasks.poll_to_analyze_task", Queue::Analysis));
+    std::array::push(t, glob("app.tasks.identity_tasks.", Queue::User));
+    std::array::push(t, glob("app.tasks.account_tasks.", Queue::User));
+    std::array::push(t, glob("app.tasks.extraction_tasks.", Queue::Extraction));
+    std::array::push(t, glob("app.tasks.payment_tasks.", Queue::User));
+    t
+}
+
+spec queue_code {
+    then queue_code(Queue::User) == 0;
+    then queue_code(Queue::Extraction) == 7;
+    // Codes round-trip through `queue_of_code`.
+    then queue_code(queue_of_code(5)) == 5;
+    then queue_code(queue_of_code(0)) == 0;
+}
+
+spec queue_name {
+    then starts_with(std::string::as_str(queue_name(Queue::Llm)), "llm");
+    then std::string::len(queue_name(Queue::User)) == 10;
+}
+
+spec match_score {
+    // A glob matches by prefix and scores the prefix length.
+    then match_score(glob("app.tasks.user_tasks.", Queue::User), "app.tasks.user_tasks.create") == 21;
+    // A non-matching glob scores -1.
+    then match_score(glob("app.tasks.user_tasks.", Queue::User), "app.tasks.image_tasks.x") == 0 - 1;
+    // An exact route matches only the whole name.
+    then match_score(exact("a.b", Queue::User), "a.b") == 3;
+    then match_score(exact("a.b", Queue::User), "a.bc") == 0 - 1;
+}
+
+spec "the exact deep-analysis route beats the analysis glob" {
+    // The ordering dependency the Python config carries in a comment, enforced.
+    when let dev_table = default_table(true);
+    when let prod_table = default_table(false);
+    then queue_code(route_of(dev_table, "app.tasks.analysis_tasks.run_deep_analysis_task")) == 5;
+    then queue_code(route_of(prod_table, "app.tasks.analysis_tasks.run_deep_analysis_task")) == 4;
+    // A sibling analysis task still takes the glob's queue in both.
+    then queue_code(route_of(dev_table, "app.tasks.analysis_tasks.recover_stale_analyses_task")) == 4;
+}
+
+spec route_of {
+    then queue_code(route_of(default_table(true), "app.tasks.user_tasks.delete_user")) == 0;
+    then queue_code(route_of(default_table(true), "app.tasks.image_tasks.resize")) == 3;
+    then queue_code(route_of(default_table(true), "app.tasks.extraction_tasks.batch")) == 7;
+    // auth_email rides the notification queue, as the table says.
+    then queue_code(route_of(default_table(true), "app.tasks.auth_email_tasks.send_verify")) == 1;
+    // An unrouted name falls back to the default queue.
+    then queue_code(route_of(default_table(true), "app.tasks.unknown.thing")) == 0;
+    // The crawler poll task that is pulled from the analysis side.
+    then queue_code(route_of(default_table(true), "app.tasks.crawler_tasks.poll_to_analyze_task")) == 4;
+    then queue_code(route_of(default_table(true), "app.tasks.crawler_tasks.crawl_site_task")) == 6;
+}

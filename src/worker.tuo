@@ -1,0 +1,223 @@
+module worker;
+
+// worker — executing a reserved message and settling it.
+//
+// A Celery worker loops: reserve one message, run the body, then ack it. What
+// happens between reserve and ack is the whole of the engine's correctness,
+// and `settle` is that step in one place -- run, decide the next state from
+// the policy, and either ack (terminal) or re-publish with the retry's ETA.
+//
+// Executing the body is a `match` on the registered id rather than a lookup
+// of a callable by string. That is forced by the language -- v0 has no
+// dynamic dispatch by name -- and it is also the safer shape: an id with no
+// arm is a compile error, where Celery's `NotRegistered` is a runtime one.
+// The bodies here are deterministic models, not the real work: the real ones
+// call SQLAlchemy, commercial LLMs, and image libraries, none of which
+// tuonelang v0 has bindings for. What is modelled faithfully is the part the
+// queue is responsible for -- whether a body SUCCEEDED, and what the engine
+// does next.
+
+import broker::Broker;
+import broker::reserve;
+import broker::ack;
+import broker::publish;
+import broker::copy_task;
+import registry::policy_of;
+import registry::queue_for;
+import routing::Queue;
+import task::Outcome;
+import task::State;
+import task::Task;
+import task::apply_outcome;
+import task::state_code;
+
+/// The result of settling one message: what the task became, and whether the
+/// worker put it back on the queue.
+pub struct Settled {
+    state_code: Int,
+    requeued: Bool,
+    retries: Int,
+}
+
+/// Execute a task body and report whether it succeeded.
+///
+/// A deterministic stand-in for the real work. `arg` decides the outcome so
+/// the engine's failure paths are reachable from a spec: a NEGATIVE argument
+/// models a body that raised. Real bodies fail on network timeouts and LLM
+/// errors; what the queue needs to know is only this one bit.
+pub fn run_body(take name_id: Int, take arg: Int) -> Outcome {
+    if arg < 0 {
+        Outcome::Failed
+    } else {
+        if name_id == registry::id_run_deep_analysis() {
+            // Deep analysis is the one body with a real precondition: it needs
+            // an analysis id to work on, and zero is not one.
+            if arg == 0 {
+                Outcome::Failed
+            } else {
+                Outcome::Ok
+            }
+        } else {
+            Outcome::Ok
+        }
+    }
+}
+
+/// Run one reserved message and settle it: ack, or requeue for a retry.
+///
+/// The late ack in full. The message is acknowledged in every case, because
+/// the worker did finish with it -- a RETRY is then a NEW message with a
+/// later ETA, which is exactly how Celery's `self.retry()` behaves (it
+/// re-sends rather than un-acking). A crashed worker acks nothing, and
+/// `broker::requeue_unacked` covers that path instead.
+pub fn settle(mut b: Broker, in t: Task, take now_secs: Int, take dev: Bool) -> Settled {
+    let policy = policy_of(t.name_id);
+    let outcome = run_body(t.name_id, t.arg);
+    let next = apply_outcome(t, policy, outcome, now_secs);
+    let _acked = ack(b, t.id);
+    let code = state_code(next.state);
+    if code == 3 {
+        // RETRY: back onto the task's own queue, dated for its delay.
+        publish(b, next, queue_for(next.name_id, dev));
+        Settled { state_code: code, requeued: true, retries: next.retries }
+    } else {
+        Settled { state_code: code, requeued: false, retries: next.retries }
+    }
+}
+
+/// Reserve one due message from `queue` and settle it.
+///
+/// Returns the settlement, or `None` when the queue had nothing due. This is
+/// one turn of a worker's main loop.
+pub fn step(mut b: Broker, in queue: Queue, take now_secs: Int, take dev: Bool) -> Option[Settled] {
+    let got = reserve(b, queue, now_secs);
+    match got {
+        Some { value } => Some { value: settle(b, value, now_secs, dev) },
+        None => None,
+    }
+}
+
+/// Drain `queue` at `now_secs`, settling up to `budget` messages.
+///
+/// Returns how many were settled. The budget bounds the loop -- a retry that
+/// lands back on the same queue with a zero delay would otherwise spin.
+pub fn drain(mut b: Broker, in queue: Queue, take now_secs: Int, take budget: Int, take dev: Bool) -> Int {
+    var done = 0;
+    var going = true;
+    while going && done < budget {
+        let s = step(b, queue, now_secs, dev);
+        let got = match s {
+            Some { value } => true,
+            None => false,
+        };
+        if got {
+            done = done + 1;
+        } else {
+            going = false;
+        }
+    }
+    done
+}
+
+spec run_body {
+    // An ordinary body succeeds.
+    then task::state_code(task::next_state(task::new_task(1, registry::id_process_image(), 5), task::policy_none(), run_body(registry::id_process_image(), 5))) == 2;
+    // A negative argument models a raising body.
+    then task::state_code(task::next_state(task::new_task(1, registry::id_process_image(), 0 - 1), task::policy_none(), run_body(registry::id_process_image(), 0 - 1))) == 4;
+}
+
+spec "a successful task is acked and leaves the queue empty" {
+    when var b = broker::empty();
+    when let t = task::new_task(1, registry::id_process_image(), 42);
+    when let _p = publish(b, t, Queue::Image);
+    when let out = step(b, Queue::Image, 0, true);
+    then settled_state(out) == 2;
+    then !settled_requeued(out);
+    then broker::depth(b, Queue::Image) == 0;
+    then broker::unacked_count(b) == 0;
+}
+
+spec "a failing task is requeued with its retry delay" {
+    when var b = broker::empty();
+    // process_image carries max_retries=3, default_retry_delay=60.
+    when let t = task::new_task(1, registry::id_process_image(), 0 - 1);
+    when let _p = publish(b, t, Queue::Image);
+    when let out = step(b, Queue::Image, 1000, true);
+    then settled_state(out) == 3;
+    then settled_requeued(out);
+    then settled_retries(out) == 1;
+    // It is back on its queue, but dated 60 seconds out -- not due yet.
+    then broker::depth(b, Queue::Image) == 1;
+    then broker::peek_index(b, Queue::Image, 1000) == 0 - 1;
+    then broker::peek_index(b, Queue::Image, 1060) == 0;
+}
+
+spec "a task that exhausts its retries ends in FAILURE and stops" {
+    when var b = broker::empty();
+    // A bare task with no retry budget fails on its first attempt.
+    when let t = task::new_task(1, registry::id_scan_expired_postings(), 0 - 1);
+    when let _p = publish(b, t, Queue::Questionnaire);
+    when let out = step(b, Queue::Questionnaire, 0, true);
+    then settled_state(out) == 4;
+    then !settled_requeued(out);
+    // Nothing is left owed: the queue is empty and nothing is unacked.
+    then broker::depth(b, Queue::Questionnaire) == 0;
+    then broker::unacked_count(b) == 0;
+}
+
+spec "retries are spent one per attempt until the budget runs out" {
+    when var b = broker::empty();
+    // image: max_retries=3 -- so four attempts, then FAILURE.
+    when let _p = publish(b, task::new_task(1, registry::id_process_image(), 0 - 1), Queue::Image);
+    when let a = step(b, Queue::Image, 0, true);
+    when let c = step(b, Queue::Image, 60, true);
+    when let d = step(b, Queue::Image, 120, true);
+    when let e = step(b, Queue::Image, 180, true);
+    then settled_retries(a) == 1;
+    then settled_retries(c) == 2;
+    then settled_retries(d) == 3;
+    // The fourth attempt has no budget left, so it fails for good.
+    then settled_state(e) == 4;
+    then broker::depth(b, Queue::Image) == 0;
+}
+
+spec "a worker steps only its own queue" {
+    when var b = broker::empty();
+    when let _p = publish(b, task::new_task(1, registry::id_process_image(), 1), Queue::Image);
+    // An analysis worker finds nothing to do, and leaves the image message be.
+    when let none = step(b, Queue::Analysis, 0, true);
+    then settled_state(none) == 0 - 1;
+    then broker::depth(b, Queue::Image) == 1;
+}
+
+spec drain {
+    when var b = broker::empty();
+    when let _a = publish(b, task::new_task(1, registry::id_process_image(), 1), Queue::Image);
+    when let _c = publish(b, task::new_task(2, registry::id_process_image(), 2), Queue::Image);
+    when let _d = publish(b, task::new_task(3, registry::id_process_image(), 3), Queue::Image);
+    when let n = drain(b, Queue::Image, 0, 10, true);
+    then n == 3;
+    then broker::depth(b, Queue::Image) == 0;
+}
+
+/// The state code of a settlement, or -1 when nothing was settled.
+fn settled_state(in o: Option[Settled]) -> Int {
+    match o {
+        Some { value } => value.state_code,
+        None => 0 - 1,
+    }
+}
+
+fn settled_requeued(in o: Option[Settled]) -> Bool {
+    match o {
+        Some { value } => value.requeued,
+        None => false,
+    }
+}
+
+fn settled_retries(in o: Option[Settled]) -> Int {
+    match o {
+        Some { value } => value.retries,
+        None => 0 - 1,
+    }
+}
