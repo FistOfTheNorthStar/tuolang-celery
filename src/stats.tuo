@@ -1,0 +1,352 @@
+module stats;
+
+// stats — the observable state of a run, and its JSON encoding.
+//
+// The engine computes plenty a monitor would want and then throws almost all
+// of it away: `settle` decides each message's fate and `drain` reduces the
+// lot to one integer, `main` reduces THAT to an exit code. Nothing is
+// printed, so the only way to learn a queue's depth was to add a spec.
+//
+// This module is the reporting layer that was missing. It is deliberately
+// PURE -- it builds strings, it does not write them -- so every function here
+// is spec-testable. `api.tuo` is the effectful shell that serves what this
+// module produces, and it has no specs at all (`R0007`); keeping the split
+// sharp is what lets the interesting half be proven.
+//
+// What it can honestly report is a SNAPSHOT: the broker drains to completion
+// inside a run, so there is no long-lived "currently running" job to observe.
+// `run_snapshot` therefore reports what a completed run did -- per queue and
+// per outcome -- plus whatever is left sitting in the broker afterwards,
+// which is where a retry with a future ETA shows up.
+
+import broker::Broker;
+import broker::depth;
+import broker::unacked_count;
+import routing::Queue;
+import routing::queue_of_code;
+import routing::queue_name;
+import worker::DrainReport;
+import worker::empty_report;
+import worker::report_merge;
+import worker::drain_reported;
+
+/// One queue's line in a snapshot: what it processed and what it still holds.
+///
+/// `depth` is the queue's remaining backlog AFTER the drain -- a retry dated
+/// into the future stays there, which is exactly the state an operator wants
+/// to see and the one a bare settled-count hides.
+pub struct QueueStat {
+    queue_code: Int,
+    depth: Int,
+    settled: Int,
+    succeeded: Int,
+    failed: Int,
+    retried: Int,
+}
+
+/// A whole run's observable state.
+pub struct Snapshot {
+    queues: Array[QueueStat],
+    totals: DrainReport,
+    backlog: Int,
+    unacked: Int,
+}
+
+/// Drain every queue at `now_secs`, recording each one's line.
+///
+/// This is `main::drain_all` with the detail kept instead of summed away.
+pub fn run_snapshot(mut b: Broker, take now_secs: Int, take dev: Bool) -> Snapshot {
+    var lines = std::array::empty();
+    var totals = empty_report();
+    var q = 0;
+    while q < broker::lane_count() {
+        let queue = queue_of_code(q);
+        let r = drain_reported(b, queue, now_secs, 64, dev);
+        totals = report_merge(totals, r);
+        std::array::push(lines, QueueStat {
+            queue_code: q,
+            depth: depth(b, queue),
+            settled: r.settled,
+            succeeded: r.succeeded,
+            failed: r.failed,
+            retried: r.retried,
+        });
+        q = q + 1;
+    }
+    Snapshot { queues: lines, totals: totals, backlog: broker::total_depth(b), unacked: unacked_count(b) }
+}
+
+/// The decimal text of `n`, built on the `std::string` builtins.
+///
+/// `std::str::to_string` would do this, but it lives in the `std::str`
+/// ALGORITHM module -- a stdlib source file a program must be compiled
+/// alongside. Building it here on `push_byte` keeps the package the
+/// self-contained set of inputs the README claims it is.
+pub fn int_to_string(take n: Int) -> String {
+    if n == 0 {
+        std::string::from_str("0")
+    } else {
+        var neg = false;
+        var m = n;
+        if m < 0 {
+            neg = true;
+            m = 0 - m;
+        }
+        var digits = std::array::empty();
+        while m > 0 {
+            std::array::push(digits, m % 10);
+            m = m / 10;
+        }
+        var out = std::string::empty();
+        if neg {
+            std::string::push_byte(out, 45);
+        }
+        var i = std::array::len(digits) - 1;
+        while i >= 0 {
+            std::string::push_byte(out, 48 + std::array::get(digits, i));
+            i = i - 1;
+        }
+        out
+    }
+}
+
+/// Append a raw `Str` to a `String`, byte by byte.
+fn push_str(mut out: String, in s: Str) -> () {
+    var i = 0;
+    let n = std::str::len(s);
+    while i < n {
+        std::string::push_byte(out, std::str::byte_at(s, i));
+        i = i + 1;
+    }
+}
+
+/// Append `"key": value` as a JSON number field.
+fn push_num_field(mut out: String, in key: Str, take value: Int) -> () {
+    std::string::push_byte(out, 34);
+    push_str(out, key);
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    push_str(out, std::string::as_str(int_to_string(value)));
+}
+
+/// One queue's JSON object.
+pub fn queue_json(in s: QueueStat) -> String {
+    var out = std::string::empty();
+    std::string::push_byte(out, 123);
+    // The queue's real Celery name, so the output is greppable against the
+    // broker an operator is actually looking at.
+    std::string::push_byte(out, 34);
+    push_str(out, "queue");
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    std::string::push_byte(out, 34);
+    push_str(out, std::string::as_str(queue_name(queue_of_code(s.queue_code))));
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "depth", s.depth);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "settled", s.settled);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "succeeded", s.succeeded);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "failed", s.failed);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "retried", s.retried);
+    std::string::push_byte(out, 125);
+    out
+}
+
+/// The whole snapshot as a JSON object -- the `/stats` response body.
+pub fn snapshot_json(in s: Snapshot) -> String {
+    var out = std::string::empty();
+    std::string::push_byte(out, 123);
+    push_num_field(out, "settled", s.totals.settled);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "succeeded", s.totals.succeeded);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "failed", s.totals.failed);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "retried", s.totals.retried);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "retries_spent", s.totals.retries_spent);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "backlog", s.backlog);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "unacked", s.unacked);
+    std::string::push_byte(out, 44);
+    std::string::push_byte(out, 34);
+    push_str(out, "queues");
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    std::string::push_byte(out, 91);
+    var i = 0;
+    while i < std::array::len(s.queues) {
+        if i > 0 {
+            std::string::push_byte(out, 44);
+        }
+        push_str(out, std::string::as_str(queue_json(std::array::get(s.queues, i))));
+        i = i + 1;
+    }
+    std::string::push_byte(out, 93);
+    std::string::push_byte(out, 125);
+    out
+}
+
+/// A task state's name, as Celery spells it in a result backend.
+pub fn state_label(take code: Int) -> Str {
+    if code == 0 {
+        "PENDING"
+    } else {
+        if code == 1 {
+            "STARTED"
+        } else {
+            if code == 2 {
+                "SUCCESS"
+            } else {
+                if code == 3 {
+                    "RETRY"
+                } else {
+                    "FAILURE"
+                }
+            }
+        }
+    }
+}
+
+/// One pending job as a JSON object: its id, its real dotted task name, the
+/// queue it waits on, its state, and when it becomes due.
+///
+/// This is the `/jobs` line. `eta` is what makes a backlog legible -- a job
+/// sitting at depth with an ETA 180 seconds out is a retry waiting its turn,
+/// not a stuck message, and the two look identical in a depth count.
+pub fn job_json(in t: task::Task, take dev: Bool) -> String {
+    var out = std::string::empty();
+    std::string::push_byte(out, 123);
+    push_num_field(out, "id", t.id);
+    std::string::push_byte(out, 44);
+    std::string::push_byte(out, 34);
+    push_str(out, "task");
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    std::string::push_byte(out, 34);
+    push_str(out, registry::name_of(t.name_id));
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 44);
+    std::string::push_byte(out, 34);
+    push_str(out, "queue");
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    std::string::push_byte(out, 34);
+    push_str(out, std::string::as_str(queue_name(registry::queue_for(t.name_id, dev))));
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 44);
+    std::string::push_byte(out, 34);
+    push_str(out, "state");
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 58);
+    std::string::push_byte(out, 34);
+    push_str(out, state_label(task::state_code(t.state)));
+    std::string::push_byte(out, 34);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "retries", t.retries);
+    std::string::push_byte(out, 44);
+    push_num_field(out, "eta", t.eta_secs);
+    std::string::push_byte(out, 125);
+    out
+}
+
+/// Every job still queued, across all eight lanes -- the `/jobs` response.
+pub fn jobs_json(in b: Broker, take dev: Bool) -> String {
+    var out = std::string::empty();
+    std::string::push_byte(out, 91);
+    var first = true;
+    var q = 0;
+    while q < broker::lane_count() {
+        let waiting = broker::pending(b, queue_of_code(q));
+        var i = 0;
+        while i < std::array::len(waiting) {
+            if !first {
+                std::string::push_byte(out, 44);
+            }
+            first = false;
+            push_str(out, std::string::as_str(job_json(std::array::get(waiting, i), dev)));
+            i = i + 1;
+        }
+        q = q + 1;
+    }
+    std::string::push_byte(out, 93);
+    out
+}
+
+spec int_to_string {
+    then std::string::as_str(int_to_string(0)) == "0";
+    then std::string::as_str(int_to_string(7)) == "7";
+    then std::string::as_str(int_to_string(14)) == "14";
+    then std::string::as_str(int_to_string(1024)) == "1024";
+    then std::string::as_str(int_to_string(0 - 3)) == "-3";
+}
+
+spec "a snapshot accounts for every queue" {
+    when var b = broker::empty();
+    when let s = run_snapshot(b, 900, true);
+    // One line per lane, always -- an idle queue reports zeroes rather than
+    // vanishing, so the shape of the response does not depend on the traffic.
+    then std::array::len(s.queues) == 8;
+    then s.totals.settled == 0;
+    then s.backlog == 0;
+}
+
+spec "a snapshot separates what settled from what is still queued" {
+    when var b = broker::empty();
+    // Deep analysis fails its body and retries with a 180s ETA, so after a
+    // drain at t=0 it is settled ONCE and still sitting in the broker.
+    when let _a = broker::publish(b, task::new_task(1, registry::id_run_deep_analysis(), 0), Queue::Llm);
+    when let s = run_snapshot(b, 0, true);
+    then s.totals.settled == 1;
+    then s.totals.retried == 1;
+    then s.totals.succeeded == 0;
+    // The retry is still owed: it shows as backlog, not as a completed job.
+    then s.backlog == 1;
+    // Nothing is left un-acked -- the retry is a NEW message, per `settle`.
+    then s.unacked == 0;
+}
+
+spec snapshot_json {
+    when var b = broker::empty();
+    when let _a = broker::publish(b, task::new_task(1, registry::id_resize_image(), 5), Queue::Image);
+    when let s = run_snapshot(b, 0, true);
+    when let body = std::string::as_str(snapshot_json(s));
+    // A well-formed object that leads with the totals.
+    then routing::starts_with(body, "{\"settled\":1,\"succeeded\":1,\"failed\":0,\"retried\":0");
+    then std::str::len(body) > 100;
+}
+
+spec queue_json {
+    when var b = broker::empty();
+    when let _a = broker::publish(b, task::new_task(1, registry::id_resize_image(), 5), Queue::Image);
+    when let s = run_snapshot(b, 0, true);
+    // Lane 3 is the image queue, and it settled the one message.
+    when let line = std::string::as_str(queue_json(std::array::get(s.queues, 3)));
+    then routing::starts_with(line, "{\"queue\":\"image_queue\",\"depth\":0,\"settled\":1");
+}
+
+spec state_label {
+    then state_label(0) == "PENDING";
+    then state_label(3) == "RETRY";
+    then state_label(4) == "FAILURE";
+}
+
+spec "a retry appears in /jobs with its ETA, not as a stuck message" {
+    when var b = broker::empty();
+    when let _a = broker::publish(b, task::new_task(1, registry::id_run_deep_analysis(), 0), Queue::Llm);
+    when let _s = run_snapshot(b, 0, true);
+    // The drain left one retry behind, dated 180s out.
+    when let body = std::string::as_str(jobs_json(b, true));
+    then routing::starts_with(body, "[{\"id\":1,\"task\":\"app.tasks.analysis_tasks.run_deep_analysis_task\"");
+    then std::str::len(body) > 80;
+}
+
+spec "an empty broker reports an empty job list" {
+    when var b = broker::empty();
+    then std::string::as_str(jobs_json(b, true)) == "[]";
+}

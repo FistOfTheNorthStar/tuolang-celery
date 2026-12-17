@@ -44,7 +44,7 @@ pub fn id_run_deep_analysis() -> Int {
 pub fn id_recover_stale_analyses() -> Int {
     4
 }
-pub fn id_process_image() -> Int {
+pub fn id_resize_image() -> Int {
     5
 }
 pub fn id_crawl_site() -> Int {
@@ -65,7 +65,7 @@ pub fn id_cleanup_deactivated_accounts() -> Int {
 pub fn id_cancel_stale_payments() -> Int {
     11
 }
-pub fn id_extract_documents() -> Int {
+pub fn id_cleanup_extraction_sources() -> Int {
     12
 }
 pub fn id_verify_identity() -> Int {
@@ -84,10 +84,10 @@ pub fn task_count() -> Int {
 /// of the registry and the router, not a shortcut.
 pub fn name_of(take id: Int) -> Str {
     if id == 0 {
-        "app.tasks.auth_email_tasks.send_verification_email_task"
+        "app.tasks.auth_email_tasks.send_email_verification_task"
     } else {
         if id == 1 {
-            "app.tasks.auth_email_tasks.send_password_reset_task"
+            "app.tasks.auth_email_tasks.send_password_reset_email_task"
         } else {
             if id == 2 {
                 "app.tasks.match_tasks.scan_expired_postings_task"
@@ -99,7 +99,7 @@ pub fn name_of(take id: Int) -> Str {
                         "app.tasks.analysis_tasks.recover_stale_analyses_task"
                     } else {
                         if id == 5 {
-                            "app.tasks.image_tasks.process_image_task"
+                            "app.tasks.image_tasks.resize_image_task"
                         } else {
                             if id == 6 {
                                 "app.tasks.crawler_tasks.crawl_site_task"
@@ -120,9 +120,9 @@ pub fn name_of(take id: Int) -> Str {
                                                     "app.tasks.payment_tasks.cancel_stale_pending_payments"
                                                 } else {
                                                     if id == 12 {
-                                                        "app.tasks.extraction_tasks.extract_documents_task"
+                                                        "app.tasks.extraction_tasks.cleanup_extraction_sources_task"
                                                     } else {
-                                                        "app.tasks.identity_tasks.verify_identity_task"
+                                                        "app.tasks.identity_tasks.create_stripe_verification_session"
                                                     }
                                                 }
                                             }
@@ -140,32 +140,31 @@ pub fn name_of(take id: Int) -> Str {
 
 /// The retry policy a task was declared with.
 ///
-/// Transcribed from the decorators: the auth-email, image, identity and
-/// crawler tasks carry `max_retries=3, default_retry_delay=60`; deep analysis
-/// and extraction carry `max_retries=2` with longer delays; the bare
-/// `@celery_app.task` tasks get no retries at all.
+/// Transcribed from the decorators in `app/tasks/`, task by task:
+///
+///   * auth-email (0, 1), image (5), identity (13) and `discover_businesses`
+///     (7) carry `max_retries=3, default_retry_delay=60`;
+///   * `run_deep_analysis` (3) carries `max_retries=2, default_retry_delay=180`;
+///   * `crawl_site` (6) carries `max_retries=2, default_retry_delay=120`;
+///   * the bare `@celery_app.task` entries -- `scan_expired_postings` (2),
+///     `recover_stale_analyses` (4), the two crawler polls (8, 9), the account
+///     cleanup (10), the payment sweep (11) and `cleanup_extraction_sources`
+///     (12) -- take no retry arguments, so they get none.
 pub fn policy_of(take id: Int) -> RetryPolicy {
-    if id == 0 || id == 1 {
+    if id == 0 || id == 1 || id == 5 || id == 7 || id == 13 {
+        // auth-email, image, discover_businesses, identity: 3 tries, 60s apart.
         policy_fixed(3, 60)
     } else {
         if id == 3 {
             // run_deep_analysis: max_retries=2, default_retry_delay=180
             policy_fixed(2, 180)
         } else {
-            if id == 5 || id == 6 || id == 13 {
-                policy_fixed(3, 60)
+            if id == 6 {
+                // crawl_site: max_retries=2, default_retry_delay=120
+                policy_fixed(2, 120)
             } else {
-                if id == 7 {
-                    // discover_businesses: max_retries=2, default_retry_delay=120
-                    policy_fixed(2, 120)
-                } else {
-                    if id == 12 {
-                        // extraction: max_retries=2, default_retry_delay=120
-                        policy_fixed(2, 120)
-                    } else {
-                        policy_none()
-                    }
-                }
+                // Every remaining id is a bare `@celery_app.task`.
+                policy_none()
             }
         }
     }
@@ -180,7 +179,14 @@ pub fn queue_for(take id: Int, take dev: Bool) -> Queue {
 spec name_of {
     then name_of(id_run_deep_analysis()) == "app.tasks.analysis_tasks.run_deep_analysis_task";
     then name_of(id_crawl_site()) == "app.tasks.crawler_tasks.crawl_site_task";
-    then name_of(id_verify_identity()) == "app.tasks.identity_tasks.verify_identity_task";
+    then name_of(id_verify_identity()) == "app.tasks.identity_tasks.create_stripe_verification_session";
+    // Every name below is a function that exists in `app/tasks/`. Four of
+    // these were once plausible-looking inventions that routed correctly by
+    // module glob, so no spec caught them.
+    then name_of(id_send_verification_email()) == "app.tasks.auth_email_tasks.send_email_verification_task";
+    then name_of(id_send_password_reset()) == "app.tasks.auth_email_tasks.send_password_reset_email_task";
+    then name_of(id_resize_image()) == "app.tasks.image_tasks.resize_image_task";
+    then name_of(id_cleanup_extraction_sources()) == "app.tasks.extraction_tasks.cleanup_extraction_sources_task";
 }
 
 spec policy_of {
@@ -190,7 +196,28 @@ spec policy_of {
     then task::retry_delay(policy_of(id_run_deep_analysis()), 0) == 180;
     // A bare task does not retry.
     then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_scan_expired_postings()));
-    then task::can_retry(task::new_task(1, 0, 0), policy_of(id_process_image()));
+    then task::can_retry(task::new_task(1, 0, 0), policy_of(id_resize_image()));
+}
+
+spec "the two crawler policies are not interchangeable" {
+    // These were once transcribed the wrong way round. `crawl_site` is the
+    // SLOW, less-forgiving one (2 tries, 120s); `discover_businesses` is the
+    // fast one (3 tries, 60s). Pinning both delays AND both budgets means a
+    // swap cannot pass again.
+    then task::retry_delay(policy_of(id_crawl_site()), 0) == 120;
+    then task::retry_delay(policy_of(id_discover_businesses()), 0) == 60;
+    // Budgets: crawl_site gets 2 attempts, discover_businesses 3.
+    then !task::can_retry(task::new_task_retried(1, 0, 0, 2), policy_of(id_crawl_site()));
+    then task::can_retry(task::new_task_retried(1, 0, 0, 2), policy_of(id_discover_businesses()));
+}
+
+spec "the beat-scheduled cleanups take no retries" {
+    // Slot 12 is `cleanup_extraction_sources_task`, a bare `@celery_app.task`
+    // -- not the retrying `extract_document_task` it was once named for.
+    then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_cleanup_extraction_sources()));
+    then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_cleanup_deactivated_accounts()));
+    then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_cancel_stale_payments()));
+    then !task::can_retry(task::new_task(1, 0, 0), policy_of(id_recover_stale_analyses()));
 }
 
 spec "every registered task routes to a real queue" {
@@ -198,9 +225,9 @@ spec "every registered task routes to a real queue" {
     // the fourteen names resolves, and deep analysis honours the dev split.
     then routing::queue_code(queue_for(id_send_verification_email(), true)) == 1;
     then routing::queue_code(queue_for(id_scan_expired_postings(), true)) == 2;
-    then routing::queue_code(queue_for(id_process_image(), true)) == 3;
+    then routing::queue_code(queue_for(id_resize_image(), true)) == 3;
     then routing::queue_code(queue_for(id_crawl_site(), true)) == 6;
-    then routing::queue_code(queue_for(id_extract_documents(), true)) == 7;
+    then routing::queue_code(queue_for(id_cleanup_extraction_sources(), true)) == 7;
     then routing::queue_code(queue_for(id_cleanup_deactivated_accounts(), true)) == 0;
     then routing::queue_code(queue_for(id_cancel_stale_payments(), true)) == 0;
     then routing::queue_code(queue_for(id_verify_identity(), true)) == 0;

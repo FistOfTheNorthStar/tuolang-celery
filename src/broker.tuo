@@ -81,6 +81,24 @@ pub fn unacked_count(in b: Broker) -> Int {
     std::array::len(b.unacked)
 }
 
+/// The messages still waiting on `queue`, in FIFO order.
+///
+/// A read-only view for reporting -- `stats` uses it to describe what a run
+/// left behind (a retry dated into the future, most often). It copies, so a
+/// monitor cannot reach in and mutate the broker it is observing.
+pub fn pending(in b: Broker, in queue: Queue) -> Array[Task] {
+    let want = queue_code(queue);
+    var out = std::array::empty();
+    var i = 0;
+    while i < std::array::len(b.lanes) {
+        if std::array::get(b.lane_of, i) == want {
+            std::array::push(out, copy_task(std::array::get(b.lanes, i)));
+        }
+        i = i + 1;
+    }
+    out
+}
+
 /// The index of the first message on `queue` that is due at `now_secs`, or -1.
 ///
 /// FIFO order with an ETA gate: the earliest-published due message wins, and

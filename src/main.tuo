@@ -169,6 +169,20 @@ spec queue_workload {
     then queue_workload(routing::queue_code(Queue::Llm)) == 1;
 }
 
+/// Serve the monitoring API on `port` until `max_requests` are answered.
+///
+/// Kept OUT of `main` on purpose: `main` is the acceptance oracle and must
+/// stay a fast, terminating comparison of the serial and parallel engines.
+/// A server that blocks on `accept` would destroy that contract. Run it with
+/// a one-line entrypoint of your own, or call it from a test.
+///
+///   GET /health   liveness
+///   GET /stats    per-queue and per-outcome snapshot
+///   GET /jobs     everything still queued, with state and ETA
+pub fn serve_api(take port: Int, take max_requests: Int) -> Int {
+    api::serve(port, max_requests, dev())
+}
+
 /// Run the engine and report agreement between the serial and parallel paths.
 ///
 /// Exits 0 only when the thread pool reproduces the serial engine's answer

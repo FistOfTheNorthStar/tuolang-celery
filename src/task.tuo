@@ -90,6 +90,16 @@ pub fn new_task_at(take id: Int, take name_id: Int, take arg: Int, take eta_secs
     Task { id: id, name_id: name_id, arg: arg, retries: 0, state: State::Pending, eta_secs: eta_secs }
 }
 
+/// A task instance that has already been retried `retries` times.
+///
+/// The engine produces these itself via `apply_outcome`; this constructor
+/// exists so a spec can pin a policy's retry BUDGET directly, rather than
+/// only its delay -- two policies with the same delay and different budgets
+/// are different policies.
+pub fn new_task_retried(take id: Int, take name_id: Int, take arg: Int, take retries: Int) -> Task {
+    Task { id: id, name_id: name_id, arg: arg, retries: retries, state: State::Pending, eta_secs: 0 }
+}
+
 /// A state's stable numeric code, so specs can compare scalars (specs compare
 /// Int/Bool/Str, never enums directly).
 pub fn state_code(in s: State) -> Int {
