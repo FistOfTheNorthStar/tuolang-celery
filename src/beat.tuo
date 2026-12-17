@@ -103,7 +103,7 @@ pub fn default_schedule(take first_id: Int) -> Schedule {
     add(s, entry(registry::id_poll_to_analyze(), 30, 0));
     add(s, entry(registry::id_poll_to_crawl(), 30, 0));
     add(s, entry(registry::id_cleanup_deactivated_accounts(), 86400, 0));
-    add(s, entry(registry::id_extract_documents(), 86400, 0));
+    add(s, entry(registry::id_cleanup_extraction_sources(), 86400, 0));
     add(s, entry(registry::id_cancel_stale_payments(), 10800, 0));
     s
 }

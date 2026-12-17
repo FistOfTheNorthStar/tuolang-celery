@@ -1,0 +1,24 @@
+module serve;
+
+// serve — an entrypoint for the monitoring API.
+//
+// Kept out of `src/` so it is not part of the package's module graph: `main`
+// in `src/main.tuo` is the acceptance oracle and there can be only one entry
+// point per program. Compile this one INSTEAD of `src/main.tuo`:
+//
+//   tuo run src/broker.tuo src/task.tuo src/registry.tuo src/routing.tuo \
+//           src/worker.tuo src/beat.tuo src/stats.tuo src/api.tuo serve.tuo
+//
+//   curl -s localhost:8077/stats | jq
+//   curl -s localhost:8077/jobs  | jq
+//
+// Bounded on both axes -- three requests, and a five-second accept timeout --
+// so it always terminates. Raise `max_requests` for a longer-lived server.
+fn main() -> Int {
+    let served = api::serve(8077, 3, true);
+    if served > 0 {
+        0
+    } else {
+        1
+    }
+}

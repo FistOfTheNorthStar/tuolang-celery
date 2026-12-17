@@ -97,38 +97,182 @@ pub fn step(mut b: Broker, in queue: Queue, take now_secs: Int, take dev: Bool) 
     }
 }
 
+/// What a drain observed, rather than merely how much of it happened.
+///
+/// `drain` returns a single count, which cannot tell 14 clean successes from
+/// 13 successes and one task burning through its retry budget -- the engine
+/// computes that distinction per message in `settle` and then discards it.
+/// This is that discarded detail, kept: the four outcome buckets plus the
+/// retries actually spent. It is what a monitor needs and what an exit code
+/// cannot carry.
+///
+/// `settled` counts messages a worker finished with. A RETRY is settled AND
+/// requeued -- it left the worker but is owed more work -- so `settled` is
+/// `succeeded + failed + retried`, while `requeued` tracks how many went back
+/// onto a queue.
+pub struct DrainReport {
+    settled: Int,
+    succeeded: Int,
+    failed: Int,
+    retried: Int,
+    requeued: Int,
+    retries_spent: Int,
+}
+
+/// An empty report -- the identity for `report_add`.
+pub fn empty_report() -> DrainReport {
+    DrainReport { settled: 0, succeeded: 0, failed: 0, retried: 0, requeued: 0, retries_spent: 0 }
+}
+
+/// Fold one settlement into a report.
+///
+/// The state codes are `task::state_code`'s: 2 SUCCESS, 3 RETRY, 4 FAILURE.
+/// A settled message is always exactly one of the three, so the buckets
+/// partition `settled` -- `outcome buckets partition the settled count` pins
+/// that they cannot drift apart.
+pub fn report_add(in r: DrainReport, in s: Settled) -> DrainReport {
+    let ok = if s.state_code == 2 {
+        1
+    } else {
+        0
+    };
+    let retry = if s.state_code == 3 {
+        1
+    } else {
+        0
+    };
+    let fail = if s.state_code == 4 {
+        1
+    } else {
+        0
+    };
+    let back = if s.requeued {
+        1
+    } else {
+        0
+    };
+    DrainReport {
+        settled: r.settled + 1,
+        succeeded: r.succeeded + ok,
+        failed: r.failed + fail,
+        retried: r.retried + retry,
+        requeued: r.requeued + back,
+        retries_spent: r.retries_spent + s.retries,
+    }
+}
+
+/// Add two reports -- how per-queue reports combine into a run-wide one.
+pub fn report_merge(in a: DrainReport, in b: DrainReport) -> DrainReport {
+    DrainReport {
+        settled: a.settled + b.settled,
+        succeeded: a.succeeded + b.succeeded,
+        failed: a.failed + b.failed,
+        retried: a.retried + b.retried,
+        requeued: a.requeued + b.requeued,
+        retries_spent: a.retries_spent + b.retries_spent,
+    }
+}
+
+/// Drain `queue`, reporting what each message became.
+///
+/// The same loop as `drain` -- same budget, same stopping rule -- keeping the
+/// `Settled` values instead of counting them. `drain` is now this function
+/// with the detail thrown away, so the two cannot disagree about how many
+/// messages a drain settles.
+pub fn drain_reported(mut b: Broker, in queue: Queue, take now_secs: Int, take budget: Int, take dev: Bool) -> DrainReport {
+    var r = empty_report();
+    var going = true;
+    while going && r.settled < budget {
+        let s = step(b, queue, now_secs, dev);
+        match s {
+            Some { value } => {
+                r = report_add(r, value);
+            },
+            None => {
+                going = false;
+            },
+        }
+    }
+    r
+}
+
 /// Drain `queue` at `now_secs`, settling up to `budget` messages.
 ///
 /// Returns how many were settled. The budget bounds the loop -- a retry that
 /// lands back on the same queue with a zero delay would otherwise spin.
+///
+/// This is `drain_reported` with the detail discarded, so a caller that wants
+/// only the count cannot see a different number than one that wants the
+/// breakdown.
 pub fn drain(mut b: Broker, in queue: Queue, take now_secs: Int, take budget: Int, take dev: Bool) -> Int {
-    var done = 0;
-    var going = true;
-    while going && done < budget {
-        let s = step(b, queue, now_secs, dev);
-        let got = match s {
-            Some { value } => true,
-            None => false,
-        };
-        if got {
-            done = done + 1;
-        } else {
-            going = false;
-        }
-    }
-    done
+    drain_reported(b, queue, now_secs, budget, dev).settled
+}
+
+spec "a drain reports what each message became, not just how many" {
+    when var b = broker::empty();
+    // Two images that succeed, and a deep analysis given the zero its body
+    // rejects -- so one message retries rather than succeeding.
+    when let _a = publish(b, task::new_task(1, registry::id_resize_image(), 7), Queue::Image);
+    when let _c = publish(b, task::new_task(2, registry::id_resize_image(), 8), Queue::Image);
+    when let r = drain_reported(b, Queue::Image, 0, 64, true);
+    then r.settled == 2;
+    then r.succeeded == 2;
+    then r.retried == 0;
+    then r.failed == 0;
+    then r.requeued == 0;
+}
+
+spec "a retry is reported as retried and requeued, not as a success" {
+    when var b = broker::empty();
+    // Deep analysis with arg 0: its body rejects, and it has 2 retries.
+    when let _a = publish(b, task::new_task(1, registry::id_run_deep_analysis(), 0), Queue::Llm);
+    when let r = drain_reported(b, Queue::Llm, 0, 64, true);
+    then r.settled == 1;
+    then r.succeeded == 0;
+    then r.retried == 1;
+    then r.requeued == 1;
+    // One attempt has been spent.
+    then r.retries_spent == 1;
+    // And the count `drain` would have returned hides all of that.
+    then r.settled == 1;
+}
+
+spec "outcome buckets partition the settled count" {
+    // The invariant a monitor depends on: every settled message lands in
+    // exactly one of the three buckets, so the parts always sum to the whole.
+    when var b = broker::empty();
+    when let _a = publish(b, task::new_task(1, registry::id_resize_image(), 5), Queue::Image);
+    when let _c = publish(b, task::new_task(2, registry::id_resize_image(), 0 - 1), Queue::Image);
+    when let r = drain_reported(b, Queue::Image, 0, 64, true);
+    then r.succeeded + r.failed + r.retried == r.settled;
+    // resize_image has 3 retries, so the failing one retries rather than fails.
+    then r.succeeded == 1;
+    then r.retried == 1;
+    then r.failed == 0;
+}
+
+spec "reports merge additively" {
+    when let z = empty_report();
+    then z.settled == 0;
+    when var b = broker::empty();
+    when let _a = publish(b, task::new_task(1, registry::id_resize_image(), 5), Queue::Image);
+    when let one = drain_reported(b, Queue::Image, 0, 64, true);
+    // Merging with the empty report changes nothing.
+    then report_merge(one, z).settled == one.settled;
+    then report_merge(one, one).settled == 2;
+    then report_merge(one, one).succeeded == 2;
 }
 
 spec run_body {
     // An ordinary body succeeds.
-    then task::state_code(task::next_state(task::new_task(1, registry::id_process_image(), 5), task::policy_none(), run_body(registry::id_process_image(), 5))) == 2;
+    then task::state_code(task::next_state(task::new_task(1, registry::id_resize_image(), 5), task::policy_none(), run_body(registry::id_resize_image(), 5))) == 2;
     // A negative argument models a raising body.
-    then task::state_code(task::next_state(task::new_task(1, registry::id_process_image(), 0 - 1), task::policy_none(), run_body(registry::id_process_image(), 0 - 1))) == 4;
+    then task::state_code(task::next_state(task::new_task(1, registry::id_resize_image(), 0 - 1), task::policy_none(), run_body(registry::id_resize_image(), 0 - 1))) == 4;
 }
 
 spec "a successful task is acked and leaves the queue empty" {
     when var b = broker::empty();
-    when let t = task::new_task(1, registry::id_process_image(), 42);
+    when let t = task::new_task(1, registry::id_resize_image(), 42);
     when let _p = publish(b, t, Queue::Image);
     when let out = step(b, Queue::Image, 0, true);
     then settled_state(out) == 2;
@@ -140,7 +284,7 @@ spec "a successful task is acked and leaves the queue empty" {
 spec "a failing task is requeued with its retry delay" {
     when var b = broker::empty();
     // process_image carries max_retries=3, default_retry_delay=60.
-    when let t = task::new_task(1, registry::id_process_image(), 0 - 1);
+    when let t = task::new_task(1, registry::id_resize_image(), 0 - 1);
     when let _p = publish(b, t, Queue::Image);
     when let out = step(b, Queue::Image, 1000, true);
     then settled_state(out) == 3;
@@ -168,7 +312,7 @@ spec "a task that exhausts its retries ends in FAILURE and stops" {
 spec "retries are spent one per attempt until the budget runs out" {
     when var b = broker::empty();
     // image: max_retries=3 -- so four attempts, then FAILURE.
-    when let _p = publish(b, task::new_task(1, registry::id_process_image(), 0 - 1), Queue::Image);
+    when let _p = publish(b, task::new_task(1, registry::id_resize_image(), 0 - 1), Queue::Image);
     when let a = step(b, Queue::Image, 0, true);
     when let c = step(b, Queue::Image, 60, true);
     when let d = step(b, Queue::Image, 120, true);
@@ -183,7 +327,7 @@ spec "retries are spent one per attempt until the budget runs out" {
 
 spec "a worker steps only its own queue" {
     when var b = broker::empty();
-    when let _p = publish(b, task::new_task(1, registry::id_process_image(), 1), Queue::Image);
+    when let _p = publish(b, task::new_task(1, registry::id_resize_image(), 1), Queue::Image);
     // An analysis worker finds nothing to do, and leaves the image message be.
     when let none = step(b, Queue::Analysis, 0, true);
     then settled_state(none) == 0 - 1;
@@ -192,9 +336,9 @@ spec "a worker steps only its own queue" {
 
 spec drain {
     when var b = broker::empty();
-    when let _a = publish(b, task::new_task(1, registry::id_process_image(), 1), Queue::Image);
-    when let _c = publish(b, task::new_task(2, registry::id_process_image(), 2), Queue::Image);
-    when let _d = publish(b, task::new_task(3, registry::id_process_image(), 3), Queue::Image);
+    when let _a = publish(b, task::new_task(1, registry::id_resize_image(), 1), Queue::Image);
+    when let _c = publish(b, task::new_task(2, registry::id_resize_image(), 2), Queue::Image);
+    when let _d = publish(b, task::new_task(3, registry::id_resize_image(), 3), Queue::Image);
     when let n = drain(b, Queue::Image, 0, 10, true);
     then n == 3;
     then broker::depth(b, Queue::Image) == 0;

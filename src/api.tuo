@@ -1,0 +1,314 @@
+module api;
+
+// api — a minimal read-only HTTP server over the engine's snapshot.
+//
+// Two tiers, the same split `examples/http-service` uses and for the same
+// reason: an effectful function can never appear in a spec (`R0007`), so
+// anything worth proving has to live on the pure side of the line.
+//
+//   * the PURE tier -- `route_of_path`, `status_line`, and the body builders
+//     it shares with `stats.tuo`. Routing and JSON are decisions, and they
+//     are spec-tested below;
+//   * the EFFECT tier -- `serve_once`, `serve`, and the socket calls. No
+//     specs, by construction.
+//
+// The three routes:
+//
+//   GET /health   -> 200, a liveness probe that touches no engine state
+//   GET /stats    -> 200, the per-queue and per-outcome snapshot
+//   GET /jobs     -> 200, every job still queued, with state and ETA
+//
+// Every wait is BOUNDED (`accept_timeout`, `read_byte_timeout`). The blocking
+// forms wait forever, which turns a peer that goes away into an unrecoverable
+// hang; ADR-0017 exists for this, and a monitoring endpoint that can hang is
+// worse than no endpoint. A timeout reports -3, distinct from -1 (end of
+// input) and -2 (host error), and the read loop branches on all three.
+//
+// What this deliberately is NOT: a live view of running work. The engine
+// drains a broker to completion inside a run, so `serve` snapshots ONCE at
+// startup and then answers from that. `/jobs` shows what the run left behind
+// -- a retry with a future ETA, typically. See the README's note; a genuinely
+// live view needs a step-wise engine, which is a different change.
+
+import broker::Broker;
+import stats::Snapshot;
+import stats::snapshot_json;
+import stats::jobs_json;
+import stats::run_snapshot;
+
+// --- Path tags (the pure routing core) -------------------------------------
+
+pub fn path_unknown() -> Int {
+    0
+}
+pub fn path_health() -> Int {
+    1
+}
+pub fn path_stats() -> Int {
+    2
+}
+pub fn path_jobs() -> Int {
+    3
+}
+
+/// How long any single socket wait may block, in milliseconds.
+fn io_timeout_ms() -> Int {
+    5000
+}
+
+/// The tag for a request target, or `path_unknown`.
+pub fn path_tag(in target: Str) -> Int {
+    if target == "/health" {
+        path_health()
+    } else {
+        if target == "/stats" {
+            path_stats()
+        } else {
+            if target == "/jobs" {
+                path_jobs()
+            } else {
+                path_unknown()
+            }
+        }
+    }
+}
+
+/// The status a GET of `path` answers with. Everything known is a 200; an
+/// unknown target is a 404.
+pub fn status_of(take path: Int) -> Int {
+    if path == path_unknown() {
+        404
+    } else {
+        200
+    }
+}
+
+/// Extract the request target from a request line -- the span between the
+/// first and second space of `GET /stats HTTP/1.1`.
+///
+/// Returns an empty `Str` when the line is malformed, which `path_tag` then
+/// reports as unknown, so a garbage request is a 404 rather than a crash.
+pub fn request_target(in line: Str) -> String {
+    let n = std::str::len(line);
+    var first = 0 - 1;
+    var i = 0;
+    while i < n {
+        if first < 0 && std::str::byte_at(line, i) == 32 {
+            first = i;
+        }
+        i = i + 1;
+    }
+    var out = std::string::empty();
+    if first >= 0 {
+        var j = first + 1;
+        var stop = false;
+        while j < n && !stop {
+            let b = std::str::byte_at(line, j);
+            if b == 32 {
+                stop = true;
+            } else {
+                std::string::push_byte(out, b);
+                j = j + 1;
+            }
+        }
+    }
+    out
+}
+
+/// The status line for `status`.
+pub fn status_line(take status: Int) -> Str {
+    if status == 200 {
+        "HTTP/1.1 200 OK\r\n"
+    } else {
+        "HTTP/1.1 404 Not Found\r\n"
+    }
+}
+
+/// The response body for a routed path.
+pub fn body_for(take path: Int, in snap: Snapshot, in b: Broker, take dev: Bool) -> String {
+    if path == path_health() {
+        std::string::from_str("{\"status\":\"ok\"}")
+    } else {
+        if path == path_stats() {
+            snapshot_json(snap)
+        } else {
+            if path == path_jobs() {
+                jobs_json(b, dev)
+            } else {
+                std::string::from_str("{\"error\":\"not found\"}")
+            }
+        }
+    }
+}
+
+// --- The effect tier: sockets. No specs past this point (R0007). -----------
+
+/// Read one CRLF- or LF-terminated line from `conn`.
+///
+/// EFFECT. Every byte read is bounded. Sets `read_ok` false on a timeout (-3)
+/// or host error (-2); a clean end of input (-1) ends the line normally.
+fn read_line_from(take conn: Int, mut read_ok: Bool) -> String {
+    var line = std::string::empty();
+    var done = false;
+    read_ok = true;
+    while !done {
+        let b = std::rt::read_byte_timeout(conn, io_timeout_ms());
+        if b == 13 {
+            // Consume the LF of the CRLF pair: leaving it unread makes the
+            // peer's close send RST, which discards the response we are about
+            // to write.
+            let lf = std::rt::read_byte_timeout(conn, io_timeout_ms());
+            if lf < 0 && lf != 0 - 1 {
+                read_ok = false;
+            }
+            done = true;
+        } else {
+            if b == 10 || b == 0 - 1 {
+                done = true;
+            } else {
+                if b < 0 {
+                    read_ok = false;
+                    done = true;
+                } else {
+                    std::string::push_byte(line, b);
+                }
+            }
+        }
+    }
+    line
+}
+
+/// Consume the header block up to the blank line, returning how many headers
+/// were seen. EFFECT.
+///
+/// The response must not be written until the request has been read in full,
+/// for the same RST reason as the CRLF pair above.
+fn drain_headers(take conn: Int) -> Int {
+    var count = 0;
+    var done = false;
+    while !done {
+        var ok = false;
+        let header = read_line_from(conn, ok);
+        if !ok {
+            done = true;
+        } else {
+            if std::str::len(std::string::as_str(header)) == 0 {
+                done = true;
+            } else {
+                count = count + 1;
+            }
+        }
+    }
+    count
+}
+
+/// Serve one accepted connection and close it. Returns the status served, or
+/// -1 when the request could not be read. EFFECT.
+pub fn serve_once(take conn: Int, in snap: Snapshot, in b: Broker, take dev: Bool) -> Int {
+    var read_ok = false;
+    let line = read_line_from(conn, read_ok);
+    if !read_ok {
+        std::rt::close(conn);
+        return 0 - 1;
+    }
+    let target = request_target(std::string::as_str(line));
+    let path = path_tag(std::string::as_str(target));
+    let status = status_of(path);
+    drain_headers(conn);
+    let body = body_for(path, snap, b, dev);
+    std::rt::write(conn, status_line(status));
+    std::rt::write(conn, "Content-Type: application/json\r\n");
+    std::rt::write(conn, "Connection: close\r\n\r\n");
+    std::rt::write(conn, std::string::as_str(body));
+    std::rt::write(conn, "\n");
+    std::rt::close(conn);
+    status
+}
+
+/// Listen on `port` and serve `max_requests` connections, then stop. EFFECT.
+///
+/// The socket calls go through the `std::rt` PRIMITIVES rather than the
+/// `std::net` wrappers, exactly as `examples/http-service` does: `std::net`
+/// is a stdlib source module a program must be compiled alongside, and
+/// reaching for it would cost this package its self-contained build. A
+/// descriptor is non-negative; -1/-2/-3 are host error, read error, timeout.
+///
+/// Bounded on both axes -- a request count and an accept timeout -- so the
+/// server always terminates. That is what makes it safe to run from a test
+/// or a CI job; an unbounded `while true` would be a hang with no recourse.
+/// Returns the number of connections served, or a negative listen error.
+pub fn serve(take port: Int, take max_requests: Int, take dev: Bool) -> Int {
+    let fd = std::rt::listen(port);
+    if fd < 0 {
+        return fd;
+    }
+    // Snapshot once, at startup: the engine drains to completion, so there is
+    // no evolving state to re-read per request.
+    var b = broker::empty();
+    seed_broker(b, dev);
+    let snap = run_snapshot(b, 900, dev);
+    var served = 0;
+    while served < max_requests {
+        let conn = std::rt::accept_timeout(fd, io_timeout_ms());
+        if conn >= 0 {
+            serve_once(conn, snap, b, dev);
+            served = served + 1;
+        } else {
+            // A timeout with no client: stop rather than spin.
+            served = max_requests;
+        }
+    }
+    std::rt::close(fd);
+    served
+}
+
+/// Publish one message per registered task, as `main::seed` does.
+fn seed_broker(mut b: Broker, take dev: Bool) -> () {
+    var id = 1;
+    var name_id = 0;
+    while name_id < registry::task_count() {
+        let arg = if name_id == registry::id_run_deep_analysis() {
+            0
+        } else {
+            name_id + 1
+        };
+        broker::publish(b, task::new_task(id, name_id, arg), registry::queue_for(name_id, dev));
+        id = id + 1;
+        name_id = name_id + 1;
+    }
+}
+
+spec path_tag {
+    then path_tag("/health") == path_health();
+    then path_tag("/stats") == path_stats();
+    then path_tag("/jobs") == path_jobs();
+    then path_tag("/nope") == path_unknown();
+    // A prefix is not a match -- `/statsx` is its own path.
+    then path_tag("/statsx") == path_unknown();
+}
+
+spec status_of {
+    then status_of(path_health()) == 200;
+    then status_of(path_stats()) == 200;
+    then status_of(path_unknown()) == 404;
+}
+
+spec request_target {
+    then std::string::as_str(request_target("GET /stats HTTP/1.1")) == "/stats";
+    then std::string::as_str(request_target("GET /health HTTP/1.1")) == "/health";
+    // A malformed line yields an empty target, which routes to a 404.
+    then std::string::as_str(request_target("garbage")) == "";
+    then path_tag(std::string::as_str(request_target("garbage"))) == path_unknown();
+}
+
+spec status_line {
+    then status_line(200) == "HTTP/1.1 200 OK\r\n";
+    then status_line(404) == "HTTP/1.1 404 Not Found\r\n";
+}
+
+spec "an unknown path answers 404 with an error body, not a snapshot" {
+    when var b = broker::empty();
+    when let snap = run_snapshot(b, 0, true);
+    then std::string::as_str(body_for(path_unknown(), snap, b, true)) == "{\"error\":\"not found\"}";
+    then std::string::as_str(body_for(path_health(), snap, b, true)) == "{\"status\":\"ok\"}";
+}
